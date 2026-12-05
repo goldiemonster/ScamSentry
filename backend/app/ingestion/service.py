@@ -81,9 +81,9 @@ class Ingestion:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
             # Legacy authorizations did not have independently recorded permission
             # grants; fail closed rather than fabricate consent or provenance.
-            for row in db.execute("SELECT account FROM sim_connections WHERE policy<>? AND status<>'reconnect'",(POLICY,)).fetchall():
+            for row in db.execute("SELECT account FROM sim_connections WHERE policy<>?",(POLICY,)).fetchall():
                 self.stop(db,row["account"],"revoked")
-                db.execute("UPDATE sim_connections SET status='reconnect',coverage='gap' WHERE account=?",(row["account"],))
+                db.execute("UPDATE sim_connections SET status='reconnect',coverage='gap',policy=? WHERE account=?",(POLICY,row["account"]))
             db.execute("DELETE FROM sim_pending WHERE account IN (SELECT account FROM sim_connections WHERE policy<>?)",(POLICY,))
             # Legacy pending authorizations with no connection cannot prove v2 consent.
             # Version pending state separately, including across process restart.
@@ -152,7 +152,8 @@ class Ingestion:
             db.execute("DELETE FROM sim_connections WHERE account=?", (account,))
             db.execute("INSERT INTO sim_connections(account,generation,status,policy,retain,activated,floor,cursor,watch_until,coverage,epoch,processed) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
                        (account,generation,"active",POLICY,pending["retain"],self.clock(),floor,floor,
-                        self.clock()+7*DAY,"current",self.epoch))
+                        self.clock()+7*DAY,"catching_up",self.epoch))
+            self.record_permissions(db,account,True,True,bool(pending["retain"]),"authorize")
             return True
 
     def active(self, db, account):
@@ -281,12 +282,16 @@ class Ingestion:
             else:
                 db.execute("UPDATE sim_jobs SET status=?,finished=?,lease=NULL,lease_until=NULL WHERE account=? AND generation=? AND seq=?",
                            ("failed" if outcome=="retry" else outcome,now,*key))
+                if outcome in ("retry","unavailable"):
+                    self.mark_failure(db,account)
                 if result:
-                    db.execute("UPDATE sim_connections SET processed=processed+1 WHERE account=?", (account,))
-                    if c["retain"]:
-                        db.execute("INSERT OR IGNORE INTO sim_results VALUES(?,?,?,?,?,?,?)",
+                    db.execute("UPDATE sim_connections SET processed=processed+1,last_processed=? WHERE account=?", (now,account))
+                    if c["retain"] and self.permissions(db,account)["retain"]:
+                        db.execute("""INSERT OR IGNORE INTO sim_results(account,generation,seq,created,latency,level,evidence,
+                            engine_version,policy_version,assessment_status,uncertainty_reason,potential_harm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                                    (*key,now,max(0,now-job["received"]),result["risk_level"],
-                                    json.dumps([f["id"] for f in result["findings"]])))
+                                    json.dumps([f["id"] for f in result["findings"]]),result["engine_version"],
+                                    POLICY,result["assessment_status"],result["uncertainty_reason"],result["potential_harm"]))
         return True
 
     def mark_failure(self, db, account, count=1):
