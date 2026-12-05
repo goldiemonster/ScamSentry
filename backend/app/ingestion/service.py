@@ -245,6 +245,7 @@ class Ingestion:
                        (lease,now+LEASE,*key))
         # Admission and fetch serialized with revocation, then release DB during analysis.
         result=None
+        admitted=None
         outcome="done"
         try:
             with self.store.transaction(read_only=True) as db:
@@ -255,6 +256,9 @@ class Ingestion:
                                  (*key,lease,self.clock())).fetchone()
                 if not owned:
                     return False
+                if self.alerts:
+                    alert_auth=self.alerts.allowed(db,account)
+                    admitted=alert_auth["consent_generation"] if alert_auth else None
                 body=self.provider.fetch(account,key[2],db)
             if len(body)>10000:
                 outcome="unavailable"
@@ -303,7 +307,7 @@ class Ingestion:
                                     json.dumps([f["id"] for f in result["findings"]]),result["engine_version"],
                                     POLICY,result["assessment_status"],result["uncertainty_reason"],result["potential_harm"]))
                         if self.alerts:
-                            self.alerts.enqueue(db,account,key[1],key[2],result)
+                            self.alerts.enqueue(db,account,key[1],key[2],result,admitted)
         return True
 
     def mark_failure(self, db, account, count=1):

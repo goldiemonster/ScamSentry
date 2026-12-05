@@ -130,10 +130,10 @@ class Alerts:
         db.execute("INSERT OR IGNORE INTO alert_health(account) VALUES(?)",(account,))
         db.execute(f"UPDATE alert_health SET {column}={column}+1 WHERE account=?",(account,))
 
-    def enqueue(self,db,account,generation,seq,result):
+    def enqueue(self,db,account,generation,seq,result,admitted=None):
         auth=self.allowed(db,account)
         decision=decide(result)
-        if not auth or not decision or auth["connection_generation"]!=generation:
+        if not auth or not decision or auth["connection_generation"]!=generation or admitted!=auth["consent_generation"]:
             return
         if db.execute("SELECT 1 FROM alert_events WHERE account=? AND connection_generation=? AND seq=?",(account,generation,seq)).fetchone():
             return
@@ -232,6 +232,7 @@ class Alerts:
             self.count_failure(db,r["account"],"expired")
             db.execute("UPDATE alert_outbox SET status='expired',finished=?,lease=NULL,lease_until=NULL WHERE alert_id=?",(now,r["id"]))
         db.execute("DELETE FROM alert_events WHERE created<=?",(now-30*DAY,))
+        db.execute("""DELETE FROM alert_events WHERE account IN (SELECT c.account FROM sim_connections c LEFT JOIN sim_permissions p ON c.account=p.account WHERE c.status NOT IN (\'active\',\'paused\') OR c.retain=0 OR p.retain IS NOT 1)""")
         # Never resurrect prompts from an expired or revoked connection.
         db.execute("""DELETE FROM alert_events WHERE account IN (SELECT id FROM accounts WHERE expires<=?)""",(now,))
 
@@ -246,7 +247,7 @@ class Alerts:
         title,guide=GUIDANCE[r["category"]]
         return dict(id=r["id"],priority=r["priority"],category=r["category"],title=title,guidance=guide,
                     disclaimer=DISCLAIMER,recovery=RECOVERY,created=r["created"],acknowledged=r["acknowledged"],
-                    feedback=r["feedback"],delivery_status=r["status"],delivered=r["delivered"],
+                    feedback=r["feedback"],delivery_status=r["status"],delivered=r["delivered"],reminder_count=r["reminder_count"],
                     engine_version=r["engine_version"],policy_version=r["policy_version"])
 
     def inbox(self,db,account,limit=50,offset=0):
@@ -289,11 +290,11 @@ class Alerts:
         self.details(db,account,identifier)
         if not self.allowed(db,account):
             raise HTTPException(409,"Active alerts required")
-        row=db.execute("SELECT acknowledged,reminder_count FROM alert_events WHERE id=? AND account=?",(identifier,account)).fetchone()
-        if row["acknowledged"] is not None or row["reminder_count"]>=3:
+        row=db.execute("SELECT acknowledged,reminder_count,connection_generation FROM alert_events WHERE id=? AND account=?",(identifier,account)).fetchone()
+        if row["acknowledged"] is not None or row["reminder_count"]>=3 or row["connection_generation"]!=self.allowed(db,account)["connection_generation"]:
             raise HTTPException(409,"Reminder unavailable")
         target=quiet_until(self.clock()+minutes*60,self.preferences(db,account))
-        db.execute("INSERT OR IGNORE INTO alert_reminders VALUES(?,?,NULL)",(identifier,target))
+        db.execute("""INSERT INTO alert_reminders VALUES(?,?,NULL) ON CONFLICT(alert_id) DO UPDATE SET due=excluded.due,delivered=NULL WHERE alert_reminders.delivered IS NOT NULL""",(identifier,target))
         return {"scheduled":True}
 
     def reminders(self,account):

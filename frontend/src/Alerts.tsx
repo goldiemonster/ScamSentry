@@ -1,0 +1,48 @@
+import { useState } from 'react'
+type Preferences = {timezone:string;quiet_enabled:boolean;quiet_start:string;quiet_end:string;digest:string;override_high:boolean}
+export type AlertItem = {id:string;priority:string;title:string;guidance:string;disclaimer:string;recovery:string;created:number;acknowledged:number|null;feedback:string|null;delivery_status:string;reminder_count:number}
+export type AlertState = {summary:{permission:{granted:boolean};effective:boolean;unread:number;pending:number;prompts:number;failures:number;overflow:number;expired:number};items:AlertItem[];preferences:Preferences}
+const priority:Record<string,string> = {P0:'High risk',P1:'Priority review',P2:'Review',P3:'Unable to assess'}
+export function AlertsPanel({data,loading,enabled,act}:{data:AlertState|null;loading:boolean;enabled:boolean;act:(path:string,method:string,body?:object)=>void}){
+  const [page,setPage]=useState(0)
+  const [expanded,setExpanded]=useState<string|null>(null)
+  const [prefs,setPrefs]=useState<Preferences|null>(null)
+  const p=prefs||data?.preferences
+  return <section aria-labelledby="alerts-heading"><h2 id="alerts-heading">Personal alerts</h2>
+    <p>Local simulation only. No external messages are sent. Warnings are not proof of fraud.</p>
+    {!data ? <p role="status">Alert permissions and inbox not confirmed. Refresh server status.</p> : <>
+      <p role="status">Personal alert permission: {data.summary.permission.granted?'Granted':'Not granted'}. {data.summary.effective?'Inbox available.':'Inbox unavailable.'}</p>
+      <p>Durable alerts require scanning, processing and assessment retention. Turning alerts off deletes alert history.</p>
+      <button disabled={loading||(!enabled&&!data.summary.permission.granted)} onClick={()=>{setExpanded(null);setPrefs(null);act('/alerts/consent','PUT',{granted:!data.summary.permission.granted})}}>{data.summary.permission.granted?'Withdraw personal alerts':'Enable personal alerts'}</button>
+      {data.summary.effective && <>
+        <p>{data.summary.unread} unacknowledged warnings and review entries. {data.summary.pending} simulated prompts pending. {data.summary.prompts} delivered prompt groups.</p>
+        {(data.summary.failures+data.summary.overflow+data.summary.expired)>0&&<p role="alert">Alert delivery degraded. Some prompts failed, expired or exceeded capacity. Check your mailbox independently.</p>}
+        <p>High-risk entries are available immediately. Medium-risk prompts are grouped; uncertain entries are for manual review.</p>
+        <div aria-label="Alert inbox">{data.items.slice(page*10,page*10+10).map(a=><article key={a.id} className="alert-item"><h3>{priority[a.priority]}: {a.title}</h3><p>{a.guidance}</p><p>Prompt: {a.delivery_status}. {a.acknowledged!==null?'Acknowledged':'Not acknowledged'}</p>
+          <button aria-expanded={expanded===a.id} onClick={()=>setExpanded(expanded===a.id?null:a.id)}>{expanded===a.id?'Hide verification details':'Review verification details'}</button>
+          {expanded===a.id&&<div><p>{a.disclaimer}</p><p>{a.recovery}</p><p>{a.feedback?'Your reported outcome: '+a.feedback.replaceAll('_',' '):'No reported outcome.'}</p>
+            <button disabled={loading} onClick={()=>act('/alerts/'+a.id+'/feedback','POST',{value:'suspicious'})}>I still think this may be a scam</button>
+            <button disabled={loading} onClick={()=>act('/alerts/'+a.id+'/feedback','POST',{value:'verified_by_user'})}>I independently verified the request</button>
+            <button disabled={loading} onClick={()=>act('/alerts/'+a.id+'/feedback','POST',{value:'dismissed'})}>Dismiss without confirming safety</button>
+          </div>}
+          <button disabled={loading||a.acknowledged!==null} onClick={()=>act('/alerts/'+a.id+'/acknowledge','POST')}>I understand the warning</button>
+          <button disabled={loading||!enabled||a.acknowledged!==null||a.reminder_count>=3} onClick={()=>act('/alerts/'+a.id+'/remind','POST',{minutes:60})}>Remind me in one hour</button>
+          {a.reminder_count>0&&<p>Reminder prompts: {a.reminder_count}</p>}
+        </article>)}</div>
+        {!data.items.length&&<p>No personal alerts yet.</p>}
+        <button disabled={page===0||loading} onClick={()=>setPage(Math.max(0,page-1))}>Previous warnings</button>
+        <button disabled={loading||(page+1)*10>=data.items.length} onClick={()=>setPage(page+1)}>Next warnings</button>
+      </>}
+      {p&&<fieldset disabled={loading}><legend>Simulated notification preferences</legend>
+        <p>Save changes to update the server. Inbox entries remain visible during quiet hours.</p>
+        <label htmlFor="alert-zone">Timezone (IANA name)</label><input id="alert-zone" value={p.timezone} onChange={e=>setPrefs({...p,timezone:e.target.value})}/>
+        <label><input type="checkbox" checked={p.quiet_enabled} onChange={e=>setPrefs({...p,quiet_enabled:e.target.checked})}/> Quiet hours enabled</label>
+        <label htmlFor="quiet-start">Quiet hours start</label><input type="time" id="quiet-start" value={p.quiet_start} onChange={e=>setPrefs({...p,quiet_start:e.target.value})}/>
+        <label htmlFor="quiet-end">Quiet hours end</label><input type="time" id="quiet-end" value={p.quiet_end} onChange={e=>setPrefs({...p,quiet_end:e.target.value})}/>
+        <label htmlFor="digest">Review digest</label><select id="digest" value={p.digest} onChange={e=>setPrefs({...p,digest:e.target.value})}><option value="twice">9 AM and 6 PM</option><option value="once">9 AM</option><option value="manual">Manual review</option></select>
+        <label><input type="checkbox" checked={p.override_high} onChange={e=>setPrefs({...p,override_high:e.target.checked})}/> Allow high-risk prompts during quiet hours</label>
+        <button onClick={()=>{act('/alerts/preferences','PUT',p);setPrefs(null)}}>Save notification preferences</button>
+      </fieldset>}
+    </>}
+  </section>
+}
