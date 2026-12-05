@@ -1,4 +1,6 @@
 import os
+import secrets
+from contextlib import asynccontextmanager
 import sqlite3
 import time
 from typing import Literal
@@ -11,6 +13,7 @@ from app.security import Store, authenticate, has_consent, record_consent, unaut
 from app.limits import RequestLimits
 from app.detection.engine import assess
 from app.ingestion.service import Ingestion
+from app.ingestion.scheduler import Scheduler
 from app.providers.simulated import SimulatedProvider
 from app.providers.base import TemporaryFailure
 
@@ -56,14 +59,36 @@ class SimFixture(BaseModel):
     fixture: int = Field(ge=0, le=2)
 
 
+class SimNotification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    account: str = Field(pattern=r"^[a-f0-9]{32}$")
+    generation: int = Field(ge=1, le=2147483647)
+    sequence: int = Field(ge=1, le=2147483647)
+    timestamp: int = Field(ge=0, le=4102444800)
+    nonce: str = Field(pattern=r"^[a-f0-9]{32}$")
+    signature: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 def score_message(message):
     return assess(message.text)
 
 
-def create_app(path=None, rate=60, clock=time.time):
-    app = FastAPI(title="ScamSentry", version="0.4.0", docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
+    @asynccontextmanager
+    async def lifespan(app):
+        scheduler = app.state.scheduler
+        if scheduler:
+            scheduler.start()
+        try:
+            yield
+        finally:
+            if scheduler:
+                scheduler.stop()
+
+    app = FastAPI(title="ScamSentry", version="0.4.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
-    app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(clock), clock)
+    app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
+    app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
     app.add_middleware(RequestLimits, rate=rate)
@@ -105,7 +130,7 @@ def create_app(path=None, rate=60, clock=time.time):
     def delete_account(authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
-            app.state.ingestion.provider.clear(user["id"])
+            app.state.ingestion.provider.clear(user["id"], db)
             db.execute("DELETE FROM accounts WHERE id=?", (user["id"],))
             return {"deleted": True}
 
@@ -151,10 +176,26 @@ def create_app(path=None, rate=60, clock=time.time):
             if not app.state.ingestion.active(db, user["id"]):
                 raise HTTPException(409, "Simulated connection is not active")
             try:
-                app.state.ingestion.provider.inject(user["id"], body.fixture)
+                sequence = app.state.ingestion.provider.inject(user["id"], body.fixture, db)
             except TemporaryFailure:
                 raise HTTPException(429, "Synthetic mailbox limit reached")
-            return {"injected": True}
+            generation = app.state.ingestion.active(db, user["id"])["generation"]
+            account = user["id"]
+        # Simulate trusted provider delivery after commit; no credential exposed to browser.
+        timestamp = int(clock())
+        nonce = secrets.token_hex(16)
+        signature = app.state.ingestion.sign_notification(account,generation,sequence,timestamp,nonce)
+        if app.state.ingestion.notify(account,generation,sequence,timestamp,nonce,signature) and app.state.scheduler:
+            app.state.scheduler.wake.set()
+        return {"injected": True}
+
+    @app.post("/simulation/notification")
+    def notification(body: SimNotification):
+        if not app.state.ingestion.notify(body.account,body.generation,body.sequence,body.timestamp,body.nonce,body.signature):
+            raise HTTPException(401, "Simulated notification rejected")
+        if app.state.scheduler:
+            app.state.scheduler.wake.set()
+        return {"accepted": True}
 
     @app.post("/simulation/tick")
     def tick(authorization: str = Depends(credentials)):
@@ -172,4 +213,4 @@ def create_app(path=None, rate=60, clock=time.time):
     return app
 
 
-app = create_app()
+app = create_app(scheduler_interval=1.0)

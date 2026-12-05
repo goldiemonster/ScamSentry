@@ -2,6 +2,8 @@
 import json
 import secrets
 import time
+import hmac
+import hashlib
 from fastapi import HTTPException
 from app.security import CONSENT_VERSION, digest, has_consent
 from app.providers.base import TemporaryFailure, Revoked, HistoryExpired, Unavailable
@@ -44,14 +46,17 @@ def conflict():
 class Ingestion:
     def __init__(self, store, provider, clock=time.time):
         self.store, self.provider, self.clock = store, provider, clock
-        # Fake mailbox is volatile. Restart requires explicit reconnect; never silently reuse cursor.
-        self.epoch = secrets.token_hex(16)
+        # Stable durable-provider epoch; old volatile connections must reconnect once.
+        self.epoch = "durable-fixtures-v1"
+        self.notification_key = secrets.token_bytes(32)
         with store.transaction() as db:
             for statement in SCHEMA:
                 db.execute(statement)
             db.execute("UPDATE sim_connections SET status='reconnect', coverage='gap', generation=generation+1 WHERE epoch<>?", (self.epoch,))
-            db.execute("DELETE FROM sim_jobs WHERE status IN ('pending','leased')")
-            db.execute("DELETE FROM sim_pending")
+            db.execute("DELETE FROM sim_jobs WHERE account IN (SELECT account FROM sim_connections WHERE epoch<>?)", (self.epoch,))
+            db.execute("""CREATE TABLE IF NOT EXISTS sim_notifications (
+                account TEXT NOT NULL REFERENCES sim_connections(account) ON DELETE CASCADE,
+                nonce TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY(account,nonce))""")
 
     def begin(self, db, user, scanning, processing, retain):
         if not (has_consent(user) and scanning and processing):
@@ -71,7 +76,7 @@ class Ingestion:
             user = db.execute("SELECT * FROM accounts WHERE id=? AND expires>?", (account,self.clock())).fetchone()
             if not user or not has_consent(user) or pending["expires"]<=self.clock() or not approved or scope!=SCOPE:
                 return False
-            floor = self.provider.checkpoint(account)
+            floor = self.provider.checkpoint(account, db)
             previous = db.execute("SELECT generation FROM sim_connections WHERE account=?", (account,)).fetchone()
             generation = previous[0]+1 if previous else 1
             db.execute("DELETE FROM sim_connections WHERE account=?", (account,))
@@ -93,7 +98,7 @@ class Ingestion:
         db.execute("DELETE FROM sim_jobs WHERE account=?", (account,))
         if status in ("revoked","disconnected"):
             db.execute("DELETE FROM sim_results WHERE account=?", (account,))
-            self.provider.clear(account)
+            self.provider.clear(account, db)
 
     def control(self, db, user, action):
         account=user["id"]
@@ -104,7 +109,7 @@ class Ingestion:
             if not row or row["status"]!="paused" or row["epoch"]!=self.epoch or not has_consent(user):
                 raise conflict()
             # A pause is a coverage gap; do not import messages received during it.
-            floor=self.provider.checkpoint(account)
+            floor=self.provider.checkpoint(account, db)
             db.execute("UPDATE sim_connections SET status='active', floor=?, cursor=?, activated=?, coverage='gap' WHERE account=?",
                        (floor,floor,self.clock(),account))
 
@@ -119,9 +124,9 @@ class Ingestion:
                     db.execute("UPDATE sim_connections SET watch_until=? WHERE account=?", (self.clock()+7*DAY,account))
                 gap=c["coverage"]=="gap"
                 try:
-                    refs=self.provider.history(account,c["cursor"],PAGE)
+                    refs=self.provider.history(account,c["cursor"],PAGE,db)
                 except HistoryExpired:
-                    refs=self.provider.recover(account,c["cursor"],PAGE)
+                    refs=self.provider.recover(account,c["cursor"],PAGE,db)
                     gap=True
                 cursor=c["cursor"]
                 for ref in refs:
@@ -165,7 +170,7 @@ class Ingestion:
                                  (*key,lease,self.clock())).fetchone()
                 if not owned:
                     return False
-                body=self.provider.fetch(account,key[2])
+                body=self.provider.fetch(account,key[2],db)
             if len(body)>10000:
                 outcome="unavailable"
             else:
@@ -207,11 +212,49 @@ class Ingestion:
         now=self.clock()
         with self.store.transaction() as db:
             db.execute("DELETE FROM sim_pending WHERE expires<=?", (now,))
+            db.execute("DELETE FROM sim_notifications WHERE expires<=?", (now,))
+            self.provider.expire(db, now-DAY)
             db.execute("DELETE FROM sim_results WHERE created<=?", (now-90*DAY,))
             db.execute("DELETE FROM sim_jobs WHERE finished<=? OR (status IN ('pending','leased') AND received<=?)",
                        (now-7*DAY,now-DAY))
             db.execute("DELETE FROM accounts WHERE expires<=?", (now,))
             self.provider.prune({r[0] for r in db.execute("SELECT id FROM accounts")})
+
+    def sign_notification(self, account, generation, sequence, timestamp, nonce):
+        payload = json.dumps([account,generation,sequence,timestamp,nonce], separators=(",",":")).encode()
+        return hmac.new(self.notification_key,payload,hashlib.sha256).hexdigest()
+
+    def notify(self, account, generation, sequence, timestamp, nonce, signature):
+        now = self.clock()
+        if abs(now-timestamp)>60 or not hmac.compare_digest(
+                self.sign_notification(account,generation,sequence,timestamp,nonce),signature):
+            return False
+        with self.store.transaction() as db:
+            c=self.active(db,account)
+            if not c or c["generation"]!=generation or sequence>self.provider.checkpoint(account,db):
+                return False
+            if db.execute("SELECT count(*) FROM sim_notifications WHERE account=?", (account,)).fetchone()[0]>=1000:
+                return False
+            return db.execute("INSERT OR IGNORE INTO sim_notifications VALUES(?,?,?)",
+                              (account,nonce,now+120)).rowcount==1
+
+    def cycle(self, after=""):
+        # Fair bounded page of accounts; the cursor wraps on a subsequent cycle.
+        self.cleanup()
+        with self.store.transaction() as db:
+            accounts=[r[0] for r in db.execute(
+                "SELECT account FROM sim_connections WHERE status='active' AND epoch=? AND account>? ORDER BY account LIMIT 20",
+                (self.epoch,after))]
+        for account in accounts:
+            try:
+                self.synchronize(account)
+                for _ in range(20):
+                    if not self.work(account):
+                        break
+            except HTTPException as exc:
+                if exc.status_code!=409:
+                    raise
+        return accounts[-1] if accounts else ""
 
     def dashboard(self, db, account):
         c=db.execute("SELECT * FROM sim_connections WHERE account=?", (account,)).fetchone()
