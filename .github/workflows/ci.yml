@@ -1,0 +1,100 @@
+name: Phase 0 quality gates
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: phase0-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install resolver
+        run: python -m pip install uv==0.10.0
+      - name: Bootstrap missing locks (review artifact only)
+        run: |
+          if [ ! -f requirements.lock ] || [ ! -f requirements-dev.lock ]; then
+            uv pip compile --universal --python-version 3.12 --generate-hashes requirements.txt -o requirements.lock
+            uv pip compile --universal --python-version 3.12 --generate-hashes -c requirements.lock requirements-dev.txt -o requirements-dev.lock
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-locks
+          path: backend/requirements*.lock
+          retention-days: 7
+      - name: Install locked dependencies
+        run: |
+          python -m venv .venv
+          uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock
+      - name: Lint and compile
+        run: |
+          uvx ruff check --select E9,F63,F7,F82 app tests
+          .venv/bin/python -m compileall -q app tests
+      - name: Run backend tests with coverage
+        run: .venv/bin/python -m pytest -q --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=85
+      - name: Audit dependencies
+        run: |
+          uvx pip-audit --disable-pip --require-hashes -r requirements.lock
+          uvx pip-audit --disable-pip --require-hashes -r requirements-dev.lock
+      - name: Require committed Python lockfiles
+        if: always()
+        run: git ls-files --error-unmatch requirements.lock requirements-dev.lock
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Bootstrap missing lock (review artifact only)
+        run: |
+          if [ ! -f package-lock.json ]; then
+            npm install --package-lock-only --ignore-scripts --no-fund
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-lock
+          path: frontend/package-lock.json
+          retention-days: 7
+      - name: Install locked dependencies
+        run: npm ci --no-fund
+      - name: Type check and production build
+        run: npm run build
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+      - name: Require committed npm lockfile
+        if: always()
+        run: git ls-files --error-unmatch package-lock.json
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history for secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
