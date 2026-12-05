@@ -6,7 +6,7 @@ Synthetic-message scam detection prototype. No real communications are ingested.
 
 Use Python 3.12 and Node.js 22. See [engineering gates](docs/engineering-gates.md) for dependency resolution, locked installs and verification commands. Install uv 0.10.0 for Python dependency management.
 
-Backend (after generating or retrieving the reviewed locks):
+Backend (install from committed locks):
 ```sh
 cd backend
 python -m venv .venv
@@ -16,7 +16,7 @@ python -m pytest -q --cov=app --cov-branch
 uvicorn app.main:app --reload
 ```
 
-Frontend (after generating or retrieving the reviewed npm lock):
+Frontend (install from committed lock):
 ```sh
 cd frontend
 npm ci
@@ -25,6 +25,6 @@ npm run dev
 ```
 
 Open http://localhost:5173. Vite proxies /api to http://127.0.0.1:8000.
-CI bootstraps missing locks as artifacts but deliberately fails the committed-lock gates until reviewed locks are committed.
+CI requires committed lockfiles and runs tests, builds and security checks without deploying.
 
 **Safety:** heuristic risk scores are not probabilities or proof of safety. Use synthetic messages only; no authentication, production controls, Gmail or SMS access are implemented. Do not expose development servers publicly. See [SECURITY.md](SECURITY.md).

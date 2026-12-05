@@ -27,14 +27,13 @@ npm audit --audit-level=high
 
 Commit reviewed lockfiles; ordinary installs should use the locks, not regenerate them.
 When manifests change, regenerate both Python locks or the npm lock as appropriate and review transitive changes.
-CI can bootstrap missing locks and upload them as review artifacts; the lockfile-presence gates intentionally fail until those files are committed.
-CI never writes to the repository and never deploys. The bootstrap artifacts are not substitutes for committed locks.
+CI requires all three committed lockfiles, checks Python lock drift, and verifies clean locked installations. CI never writes to the repository and never deploys. Initial lockfiles were resolved in GitHub Actions and recovered from the resolver output; final CI re-verifies them.
 
 ## Owner checklist before merging
 
 - Review generated locks and dependency audit findings; remediate high/critical findings.
 - Require the backend, frontend and secrets jobs on main via repository Settings > Rules > Rulesets (or branch protection). Require pull requests; block force pushes and deletion. Do not configure auto-merge.
-- Review action versions; prefer full immutable commit SHAs for third-party actions.
+- Review the pinned action commit SHAs and update them through reviewed pull requests.
 - Confirm GitHub Actions checks have completed successfully. A queued or skipped run is not a pass.
 - Verify a fresh install from committed locks and a successful frontend production build.
 
