@@ -1,5 +1,9 @@
 import os
+import secrets
+from contextlib import asynccontextmanager
 import sqlite3
+import time
+from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,6 +12,10 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.security import Store, authenticate, has_consent, record_consent, unauthorized
 from app.limits import RequestLimits
 from app.detection.engine import assess
+from app.ingestion.service import Ingestion
+from app.ingestion.scheduler import Scheduler
+from app.providers.simulated import SimulatedProvider
+from app.providers.base import TemporaryFailure
 
 
 class Message(BaseModel):
@@ -27,13 +35,60 @@ class Consent(BaseModel):
     granted: bool
 
 
+class ScanConsent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scanning: bool
+    processing: bool
+    retain: bool = False
+
+
+class SimCallback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    state: str = Field(min_length=43, max_length=43)
+    approved: bool
+    scope: str = Field(max_length=100)
+
+
+class SimControl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["pause", "resume", "disconnect"]
+
+
+class SimFixture(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    fixture: int = Field(ge=0, le=2)
+
+
+class SimNotification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    account: str = Field(pattern=r"^[a-f0-9]{32}$")
+    generation: int = Field(ge=1, le=2147483647)
+    sequence: int = Field(ge=1, le=2147483647)
+    timestamp: int = Field(ge=0, le=4102444800)
+    nonce: str = Field(pattern=r"^[a-f0-9]{32}$")
+    signature: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 def score_message(message):
     return assess(message.text)
 
 
-def create_app(path=None, rate=60):
-    app = FastAPI(title="ScamSentry", version="0.3.0", docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
+    @asynccontextmanager
+    async def lifespan(app):
+        scheduler = app.state.scheduler
+        if scheduler:
+            scheduler.start()
+        try:
+            yield
+        finally:
+            if scheduler:
+                scheduler.stop()
+
+    app = FastAPI(title="ScamSentry", version="0.4.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
+    app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
+    app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
     app.add_middleware(RequestLimits, rate=rate)
@@ -67,12 +122,15 @@ def create_app(path=None, rate=60):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
             record_consent(db, user, consent.granted)
+            if not consent.granted:
+                app.state.ingestion.stop(db, user['id'], 'revoked')
             return {"granted": consent.granted}
 
     @app.delete("/account")
     def delete_account(authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
+            app.state.ingestion.provider.clear(user["id"], db)
             db.execute("DELETE FROM accounts WHERE id=?", (user["id"],))
             return {"deleted": True}
 
@@ -84,7 +142,75 @@ def create_app(path=None, rate=60):
                 raise HTTPException(403, "Consent required")
             return score_message(message)
 
+    @app.get("/simulation")
+    def dashboard(authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            return app.state.ingestion.dashboard(db, user["id"])
+
+    @app.post("/simulation/authorize")
+    def begin(body: ScanConsent, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            return app.state.ingestion.begin(db, authenticate(db, authorization),
+                                             body.scanning, body.processing, body.retain)
+
+    @app.post("/simulation/callback")
+    def callback(body: SimCallback, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            account = authenticate(db, authorization)["id"]
+        if not app.state.ingestion.callback(account, body.state, body.approved, body.scope):
+            raise HTTPException(400, "Simulated authorization rejected")
+        return {"connected": True}
+
+    @app.post("/simulation/control")
+    def control(body: SimControl, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            app.state.ingestion.control(db, user, body.action)
+            return app.state.ingestion.dashboard(db, user["id"])
+
+    @app.post("/simulation/inject")
+    def inject(body: SimFixture, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            if not app.state.ingestion.active(db, user["id"]):
+                raise HTTPException(409, "Simulated connection is not active")
+            try:
+                sequence = app.state.ingestion.provider.inject(user["id"], body.fixture, db=db)
+            except TemporaryFailure:
+                raise HTTPException(429, "Synthetic mailbox limit reached")
+            generation = app.state.ingestion.active(db, user["id"])["generation"]
+            account = user["id"]
+        # Simulate trusted provider delivery after commit; no credential exposed to browser.
+        timestamp = int(clock())
+        nonce = secrets.token_hex(16)
+        signature = app.state.ingestion.sign_notification(account,generation,sequence,timestamp,nonce)
+        if app.state.ingestion.notify(account,generation,sequence,timestamp,nonce,signature) and app.state.scheduler:
+            app.state.scheduler.wake.set()
+        return {"injected": True}
+
+    @app.post("/simulation/notification")
+    def notification(body: SimNotification):
+        if not app.state.ingestion.notify(body.account,body.generation,body.sequence,body.timestamp,body.nonce,body.signature):
+            raise HTTPException(401, "Simulated notification rejected")
+        if app.state.scheduler:
+            app.state.scheduler.wake.set()
+        return {"accepted": True}
+
+    @app.post("/simulation/tick")
+    def tick(authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            account = authenticate(db, authorization)["id"]
+        app.state.ingestion.synchronize(account)
+        for _ in range(20):
+            if not app.state.ingestion.work(account):
+                break
+        app.state.ingestion.cleanup()
+        with app.state.store.transaction() as db:
+            authenticate(db, authorization)
+            return app.state.ingestion.dashboard(db, account)
+
     return app
 
 
-app = create_app()
+app = create_app(scheduler_interval=1.0)
