@@ -2,7 +2,7 @@
 import runpy
 from collections import defaultdict
 from pathlib import Path
-from app.detection.engine import assess
+from app.detection.v2c import assess
 from benchmark import load
 
 ROOT=Path(__file__).resolve().parents[1]

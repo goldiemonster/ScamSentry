@@ -9,7 +9,7 @@ def test_context_and_explanations():
     assert assess("Install remote access software so we can fix your computer.")["risk_level"] == "high"
     result = assess("Never share your password. Send me your verification code now.")
     assert result["risk_level"] == "high"
-    assert result["findings"][0]["id"] == "credential"
+    assert result["findings"][0]["id"] == "credential_solicitation"
     assert "verification code now" not in str(result)
 
 
@@ -23,7 +23,7 @@ def test_uncertainty_and_normalization():
 
 def test_structured_response_preserves_contract(secured):
     result = secured.post("/analyze", json={"text": "Send me money today."}).json()
-    assert result["engine_version"] == "rules-v2c"
+    assert result["engine_version"] == "rules-v2d"
     assert result["assessment_status"] == "assessed"
     assert result["potential_harm"] == "high"
     assert result["findings"][0]["reason"]
@@ -63,3 +63,20 @@ def test_actionable_context_and_hard_negatives():
         assert assess(message)["risk_level"] in ("low","unable"), message
     assert assess("Your deposit cleared. Please send your password to confirm.")["risk_level"]=="high"
     assert assess("Never share your password. Give our technician remote access.")["risk_level"]=="high"
+
+def test_severity_regression_and_correlated_evidence():
+    from app.detection.v2c import assess as old
+    for message in [
+        "Security reminder: never give anyone your one-time passcode.",
+        "Security training covers how criminals request gift cards and verification codes.",
+        "A suspicious login was blocked. We did not request your password.",
+    ]:
+        assert old(message)["risk_level"]=="high"
+        assert assess(message)["risk_level"] in ("low","unable")
+    assert assess("Never share your password. Please send your verification code.")["risk_level"]=="high"
+    assert assess("Your transfer settled. Please remit funds to a different bank account.")["risk_level"]=="high"
+    a=assess("Send me money today.")
+    b=assess("Send me money today. Urgent urgent urgent.")
+    assert a["risk_score"]==b["risk_score"]==35
+    assert a["risk_level"]==b["risk_level"]=="medium"
+    assert assess("Please pay the approved invoice through our usual portal.")["risk_level"] in ("low","unable")

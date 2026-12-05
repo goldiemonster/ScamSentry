@@ -8,6 +8,7 @@ from pathlib import Path
 from time import perf_counter
 from app.detection.v2 import assess as previous
 from app.detection.v2b import assess as assess_v2b
+from app.detection.v2c import assess as assess_v2c
 from app.detection.engine import assess
 from benchmark import metrics, wilson
 
@@ -62,7 +63,7 @@ def main():
     report={"counts":{"/".join(k):v for k,v in counts.items()},"family_counts":{k:len(v) for k,v in groups.items()},"sha256":digest,"results":{}}
     for split in groups:
         partition=[r for r in rows if r["split"]==split]
-        report["results"][split]={"v2":evaluate(partition,previous),"v2b":evaluate(partition,assess_v2b),"v2c":evaluate(partition,assess)}
+        report["results"][split]={"v2":evaluate(partition,previous),"v2b":evaluate(partition,assess_v2b),"v2c":evaluate(partition,assess_v2c),"v2d":evaluate(partition,assess)}
     print("PHASE2B_REPORT "+json.dumps(report,sort_keys=True))
 
 
