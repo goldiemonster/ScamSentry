@@ -14,7 +14,7 @@ python -m venv .venv
 uv pip sync --require-hashes requirements-dev.lock
 python -m pytest -q --cov=app --cov-branch
 python -m app.security # locally provision a 24-hour token; keep private
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --no-access-log --no-proxy-headers
 ```
 
 Frontend (install from committed lock):
@@ -31,3 +31,5 @@ CI requires committed lockfiles and runs tests, builds and security checks witho
 **Safety:** heuristic risk scores are not probabilities or proof of safety. Use synthetic messages only; local token authentication and consent are implemented; production identity, Gmail and SMS access are not implemented. Do not expose development servers publicly. See [SECURITY.md](SECURITY.md).
 
 Paste the local token into the UI and explicitly grant synthetic analysis consent. See [threat model](docs/threat-model.md).
+
+Local maintenance: run `python -m app.security --purge-expired` to remove expired accounts and their consent events. Use a private database directory and OS permissions. No remote deployment is supported.

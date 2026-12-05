@@ -1,11 +1,12 @@
 import os
 import re
+import sqlite3
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator
-from app.security import Store, authenticate
+from app.security import Store, authenticate, has_consent, record_consent
 from app.limits import RequestLimits
 
 
@@ -49,15 +50,19 @@ def score_message(message):
 
 
 def create_app(path=None, rate=60):
-    app = FastAPI(title="ScamSentry", version="0.2.0")
+    app = FastAPI(title="ScamSentry", version="0.2.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
-    app.add_middleware(RequestLimits, rate=rate)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
+    app.add_middleware(RequestLimits, rate=rate)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         return JSONResponse({"detail": "Invalid request"}, status_code=422)
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_unavailable(request, exc):
+        return JSONResponse({"detail": "Service unavailable"}, status_code=503)
 
     @app.get("/health")
     def health():
@@ -66,13 +71,13 @@ def create_app(path=None, rate=60):
     @app.get("/consent")
     def get_consent(authorization: str | None = Header(default=None)):
         with app.state.store.transaction() as db:
-            return {"granted": bool(authenticate(db, authorization)["consent"])}
+            return {"granted": has_consent(authenticate(db, authorization))}
 
     @app.put("/consent")
     def set_consent(consent: Consent, authorization: str | None = Header(default=None)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
-            db.execute("UPDATE accounts SET consent=? WHERE id=?", (int(consent.granted), user["id"]))
+            record_consent(db, user, consent.granted)
             return {"granted": consent.granted}
 
     @app.delete("/account")
@@ -86,7 +91,7 @@ def create_app(path=None, rate=60):
     def analyze(message: Message, authorization: str | None = Header(default=None)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
-            if not user["consent"]:
+            if not has_consent(user):
                 raise HTTPException(403, "Consent required")
             return score_message(message)
 

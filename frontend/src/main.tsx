@@ -12,7 +12,7 @@ function App() {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   async function request(path: string, method: string, body?: object) {
-    const response = await fetch('/api' + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store' })
+    const response = await fetch('/api' + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal: AbortSignal.timeout(15000) })
     if (!response.ok) throw new Error(response.status === 401 ? 'Invalid or expired local token.' : response.status === 403 ? 'Consent required.' : 'Request failed. Try again later.')
     return response.json()
   }
@@ -21,8 +21,8 @@ function App() {
     try {
       if (kind === 'check') setResult(await request('/analyze', 'POST', { text: message }))
       else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setConsent(false); setMessage('') }
-      else { const data = await request('/consent', 'PUT', { granted: kind === 'grant' }); setConsent(data.granted) }
-    } catch (e) { setError(e instanceof Error ? e.message : 'Request failed'); setConsent(false) }
+      else { const data = await request('/consent', 'PUT', { granted: kind === 'grant' }); setConsent(data.granted); if (kind === 'revoke') setMessage('') }
+    } catch (e) { setError(kind === 'revoke' || kind === 'delete' ? 'Action not confirmed. Retry to verify the server state.' : e instanceof Error ? e.message : 'Request failed'); setConsent(false) }
     finally { setLoading(false) }
   }
   return <main><h1>ScamSentry</h1><p>Local synthetic-message prototype. Never enter real private communications.</p>
