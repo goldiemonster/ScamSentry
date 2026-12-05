@@ -193,7 +193,7 @@ def test_digest_and_preferences(sim,monkeypatch):
     c,s,a,clock=sim
     connect(c)
     grant(c)
-    result={"risk_level":"medium","potential_harm":"high","findings":[{"category":"invoice"}],"engine_version":"test"}
+    result={"risk_level":"medium","potential_harm":"high","findings":[{"category":"invoice","id":"test"}],"engine_version":"test","assessment_status":"assessed","uncertainty_reason":None}
     monkeypatch.setattr(service,"assess",lambda _:result)
     inject(s,a,3)
     assert len(c.get("/alerts").json())==3
@@ -206,3 +206,51 @@ def test_digest_and_preferences(sim,monkeypatch):
     assert c.get("/alerts/summary").json()["prompts"]==1
     assert c.put("/alerts/preferences",json={**DEFAULT,"timezone":"invalid"}).status_code==422
     assert c.put("/alerts/preferences",json={**DEFAULT,"quiet_end":"22:00"}).status_code==422
+
+
+def test_queued_pregrant_not_backfilled(sim):
+    c,s,a,clock=sim
+    connect(c)
+    s.provider.inject(a)
+    s.synchronize(a)
+    grant(c)
+    assert s.work(a)
+    assert c.get("/alerts").json()==[]
+
+def test_concurrent_delivery_dedup(sim):
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    inject(s,a)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes=list(pool.map(lambda _:s.alerts.work(a),range(8)))
+    assert sum(outcomes)==1
+    assert c.get("/alerts/summary").json()["prompts"]==1
+
+def test_queue_overflow_and_expiry(sim,monkeypatch):
+    from app.alerts import service as alert_service
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    monkeypatch.setattr(alert_service,"QUEUE_LIMIT",1)
+    inject(s,a,2)
+    d=c.get("/alerts/summary").json()
+    assert d["overflow"]==1 and d["pending"]==1
+    with s.store.transaction() as db:
+        db.execute("UPDATE alert_outbox SET expires=0")
+        s.alerts.cleanup(db)
+    assert c.get("/alerts/summary").json()["expired"]==1
+
+def test_90_day_retention(sim):
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    inject(s,a)
+    assert s.alerts.work(a)
+    with s.store.transaction() as db:
+        db.execute("UPDATE accounts SET expires=?",(clock()+91*86400,))
+    clock.advance(90*86400)
+    s.cleanup()
+    with s.store.transaction(read_only=True) as db:
+        for table in ("alert_events","alert_outbox","alert_receipts"):
+            assert db.execute("SELECT count(*) FROM "+table).fetchone()[0]==0

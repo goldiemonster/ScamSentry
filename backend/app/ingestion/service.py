@@ -307,7 +307,7 @@ class Ingestion:
                                     json.dumps([f["id"] for f in result["findings"]]),result["engine_version"],
                                     POLICY,result["assessment_status"],result["uncertainty_reason"],result["potential_harm"]))
                         if self.alerts:
-                            self.alerts.enqueue(db,account,key[1],key[2],result,admitted)
+                            self.alerts.enqueue(db,account,key[1],key[2],result,admitted,job["received"])
         return True
 
     def mark_failure(self, db, account, count=1):

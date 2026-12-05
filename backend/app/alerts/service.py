@@ -35,7 +35,7 @@ SCHEMA=(
  alert_id TEXT PRIMARY KEY REFERENCES alert_events(id) ON DELETE CASCADE,
  status TEXT NOT NULL CHECK(status IN ('pending','leased','delivered','failed','cancelled','expired','manual')),
  attempts INTEGER NOT NULL DEFAULT 0, due REAL, lease TEXT, lease_until REAL,
- expires REAL NOT NULL, finished REAL)""",
+ expires REAL NOT NULL, finished REAL, batch_slot REAL)""",
 """CREATE INDEX IF NOT EXISTS alert_due ON alert_outbox(status,due,lease_until)""",
 """CREATE TABLE IF NOT EXISTS alert_receipts (
  alert_id TEXT PRIMARY KEY REFERENCES alert_events(id) ON DELETE CASCADE,
@@ -57,6 +57,9 @@ class Alerts:
         with store.transaction() as db:
             for statement in SCHEMA:
                 db.execute(statement)
+            if "batch_slot" not in {r["name"] for r in db.execute("PRAGMA table_info(alert_outbox)")}:
+                db.execute("ALTER TABLE alert_outbox ADD COLUMN batch_slot REAL")
+                db.execute("UPDATE alert_outbox SET batch_slot=due")
 
     def permission(self,db,account):
         row=db.execute("SELECT * FROM alert_permissions WHERE account=?",(account,)).fetchone()
@@ -66,7 +69,7 @@ class Alerts:
 
     def allowed(self,db,account,active=True):
         status="c.status='active'" if active else "c.status IN ('active','paused')"
-        return db.execute(f"""SELECT c.generation AS connection_generation, p.generation AS consent_generation
+        return db.execute(f"""SELECT c.generation AS connection_generation, p.generation AS consent_generation,p.updated AS consent_updated
             FROM accounts a JOIN sim_connections c ON c.account=a.id JOIN sim_permissions s ON s.account=a.id
             JOIN alert_permissions p ON p.account=a.id
             WHERE a.id=? AND a.expires>? AND a.consent=1 AND a.consent_version=?
@@ -121,8 +124,8 @@ class Alerts:
         for row in db.execute("""SELECT e.id,e.priority,o.due FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
             WHERE e.account=? AND o.status IN ('pending','leased','manual')""",(account,)).fetchall():
             target=due(now,row["priority"],value)
-            db.execute("UPDATE alert_outbox SET due=?,status=?,lease=NULL,lease_until=NULL WHERE alert_id=?",
-                       (target,"manual" if target is None else "pending",row["id"]))
+            db.execute("UPDATE alert_outbox SET due=?,batch_slot=?,status=?,lease=NULL,lease_until=NULL WHERE alert_id=?",
+                       (target,target,"manual" if target is None else "pending",row["id"]))
         return value
 
     def count_failure(self,db,account,column):
@@ -130,17 +133,17 @@ class Alerts:
         db.execute("INSERT OR IGNORE INTO alert_health(account) VALUES(?)",(account,))
         db.execute(f"UPDATE alert_health SET {column}={column}+1 WHERE account=?",(account,))
 
-    def enqueue(self,db,account,generation,seq,result,admitted=None):
+    def enqueue(self,db,account,generation,seq,result,admitted=None,received=None):
         auth=self.allowed(db,account)
         decision=decide(result)
-        if not auth or not decision or auth["connection_generation"]!=generation or admitted!=auth["consent_generation"]:
+        if not auth or not decision or auth["connection_generation"]!=generation or admitted!=auth["consent_generation"] or received is None or received<auth["consent_updated"]:
             return
         if db.execute("SELECT 1 FROM alert_events WHERE account=? AND connection_generation=? AND seq=?",(account,generation,seq)).fetchone():
             return
         n=db.execute("SELECT count(*) FROM alert_events WHERE account=?",(account,)).fetchone()[0]
         pending=db.execute("""SELECT count(*) FROM alert_outbox o JOIN alert_events e ON e.id=o.alert_id
             WHERE e.account=? AND o.status IN ('pending','leased')""",(account,)).fetchone()[0]
-        if n>=RETAIN_LIMIT or pending>=QUEUE_LIMIT:
+        if n>=RETAIN_LIMIT or (pending>=QUEUE_LIMIT and decision[0]!="P3" and due(self.clock(),decision[0],self.preferences(db,account)) is not None):
             self.count_failure(db,account,"overflow")
             return
         priority,category=decision
@@ -153,8 +156,8 @@ class Alerts:
             engine_version,policy_version,created,visible) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                    (identifier,account,generation,seq,auth["consent_generation"],priority,category,
                     result["engine_version"],VERSION,now,now))
-        db.execute("INSERT INTO alert_outbox(alert_id,status,due,expires) VALUES(?,?,?,?)",
-                   (identifier,"manual" if target is None else "pending",target,now+DAY))
+        db.execute("INSERT INTO alert_outbox(alert_id,status,due,expires,batch_slot) VALUES(?,?,?,?,?)",
+                   (identifier,"manual" if target is None else "pending",target,now+DAY,target))
 
     def claim(self,account):
         with self.store.transaction() as db:
@@ -186,7 +189,7 @@ class Alerts:
         with self.store.transaction() as db:
             now=self.clock()
             auth=self.allowed(db,account)
-            r=db.execute("""SELECT e.*,o.attempts,o.expires,o.due FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
+            r=db.execute("""SELECT e.*,o.attempts,o.expires,o.due,o.batch_slot FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
                 WHERE e.account=? AND e.id=? AND o.status='leased' AND o.lease=? AND o.lease_until>?""",
                          (account,identifier,lease,now)).fetchone()
             if not r or not auth or r["connection_generation"]!=auth["connection_generation"] or r["consent_generation"]!=auth["consent_generation"]:
@@ -202,7 +205,7 @@ class Alerts:
                 return False
             if success:
                 # Group medium prompts by scheduled UTC slot, not by message content.
-                batch=identifier if r["priority"]=="P0" else "digest:"+str(int(r["due"]//60))
+                batch=identifier if r["priority"]=="P0" else "digest:"+str(int(r["batch_slot"]//60))
                 db.execute("INSERT OR IGNORE INTO alert_receipts VALUES(?,?,?)",(identifier,now,batch))
                 db.execute("UPDATE alert_outbox SET status='delivered',finished=?,lease=NULL,lease_until=NULL WHERE alert_id=?",(now,identifier))
                 db.execute("INSERT OR IGNORE INTO alert_health(account) VALUES(?)",(account,))
