@@ -21,7 +21,7 @@ def evaluate(rows, detector):
         levels.append(detector(r["text"])["risk_level"])
         times.append((perf_counter()-start)*1000)
     labeled=[r for r in rows if r["label"]!="ambiguous"]
-    results=metrics(rows, levels)
+    results=metrics([{**r, 'campaign_id':r['family']} for r in rows], levels)
     results["high_precision"]=results["high_precision"] if results["high_tp"]+results["high_fp"] else None
     results["p95_ms"]=sorted(times)[math.ceil(.95*len(times))-1]
     groups=defaultdict(list)
