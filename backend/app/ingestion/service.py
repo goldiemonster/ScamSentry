@@ -51,6 +51,7 @@ class Ingestion:
         self.notification_key = secrets.token_bytes(32)
         self.last_cycle = None
         self.cycle_errors = 0
+        self.alerts = None
         with store.transaction() as db:
             for statement in SCHEMA:
                 db.execute(statement)
@@ -122,6 +123,8 @@ class Ingestion:
         if permission in ("scanning","processing"):
             self.stop(db,account,"revoked")
         else:
+            if self.alerts:
+                self.alerts.revoke(db,account,"withdraw_retention")
             self.record_permissions(db,account,p["scanning"],p["processing"],False,"withdraw_retention")
             db.execute("UPDATE sim_connections SET retain=0 WHERE account=?",(account,))
             db.execute("DELETE FROM sim_results WHERE account=?",(account,))
@@ -169,6 +172,11 @@ class Ingestion:
         db.execute("UPDATE sim_connections SET status=?, generation=generation+1, coverage='paused' WHERE account=?",
                    (status,account))
         db.execute("DELETE FROM sim_jobs WHERE account=?", (account,))
+        if self.alerts:
+            if status=="paused":
+                self.alerts.pause(db,account)
+            else:
+                self.alerts.revoke(db,account,status)
         if status in ("revoked","disconnected"):
             self.record_permissions(db,account,False,False,False,status)
             db.execute("UPDATE sim_connections SET retain=0 WHERE account=?",(account,))
@@ -294,6 +302,8 @@ class Ingestion:
                                    (*key,now,max(0,now-job["received"]),result["risk_level"],
                                     json.dumps([f["id"] for f in result["findings"]]),result["engine_version"],
                                     POLICY,result["assessment_status"],result["uncertainty_reason"],result["potential_harm"]))
+                        if self.alerts:
+                            self.alerts.enqueue(db,account,key[1],key[2],result)
         return True
 
     def mark_failure(self, db, account, count=1):
@@ -304,6 +314,8 @@ class Ingestion:
         with self.store.transaction() as db:
             db.execute("DELETE FROM sim_pending WHERE expires<=?", (now,))
             db.execute("DELETE FROM sim_notifications WHERE expires<=?", (now,))
+            if self.alerts:
+                self.alerts.cleanup(db)
             self.provider.expire(db, now-DAY)
             db.execute("DELETE FROM sim_results WHERE created<=?", (now-90*DAY,))
             db.execute("DELETE FROM sim_jobs WHERE finished<=? OR (status IN ('pending','leased') AND received<=?)",
@@ -347,6 +359,14 @@ class Ingestion:
                     self.record_cycle_error(account)
             except Exception:
                 self.record_cycle_error(account)
+            if self.alerts:
+                try:
+                    for _ in range(20):
+                        if not self.alerts.work(account):
+                            break
+                    self.alerts.reminders(account)
+                except Exception:
+                    self.record_cycle_error(account)
         self.last_cycle=self.clock()
         return accounts[-1] if accounts else ""
 

@@ -16,6 +16,8 @@ from app.ingestion.service import Ingestion
 from app.ingestion.scheduler import Scheduler
 from app.providers.simulated import SimulatedProvider
 from app.providers.base import TemporaryFailure
+from app.alerts.service import Alerts
+from app.alerts.api import router as alert_router
 
 
 class Message(BaseModel):
@@ -90,9 +92,11 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
             if scheduler:
                 scheduler.stop()
 
-    app = FastAPI(title="ScamSentry", version="0.4.1", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app = FastAPI(title="ScamSentry", version="0.5.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
     app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
+    app.state.alerts = Alerts(app.state.store, clock)
+    app.state.ingestion.alerts = app.state.alerts
     app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
@@ -112,6 +116,8 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
         if len(values) != 1:
             raise unauthorized()
         return values[0]
+
+    app.include_router(alert_router(app.state.store,app.state.alerts,credentials))
 
     @app.get("/health")
     def health():
@@ -226,6 +232,10 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
         for _ in range(20):
             if not app.state.ingestion.work(account):
                 break
+        for _ in range(20):
+            if not app.state.alerts.work(account):
+                break
+        app.state.alerts.reminders(account)
         app.state.ingestion.cleanup()
         with app.state.store.transaction(read_only=True) as db:
             authenticate(db, authorization)
