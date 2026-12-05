@@ -29,7 +29,7 @@ LEGIT_TEST = [
 ("security","You requested a password reset on {day}. If not, contact support through your usual app."),
 ("security","The fraud awareness class on {day} includes examples of urgent account suspension messages."),
 ("security","For {month}, review the guidance on gift card scams and remote access fraud."),
-("security","Your verification code expires at {time}. It is for the sign-in you initiated; keep it private."),
+("security","Your verification code expires at {time} on {day}. It is for the sign-in you initiated; keep it private."),
 ("security","Your scheduled remote support appointment is on {day} at {time}. You may cancel in the portal."),
 ("family","I bought {item} for {amount} on {day}. We can settle up next time."),
 ("family","My new number is saved in our family contact list. See you on {day}."),
