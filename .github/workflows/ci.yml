@@ -43,7 +43,7 @@ jobs:
       - name: Run backend tests with coverage
         run: .venv/bin/python -m pytest -q --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=85
       - name: Measure simulated ingestion batch
-        run: .venv/bin/python -m pytest -q -s tests/test_simulation.py::test_batch_coverage_and_latency
+        run: .venv/bin/python -m pytest -q -s tests/test_simulation.py::test_batch_coverage_and_latency tests/test_simulation.py::test_restart_recovers_pending_and_leased_jobs
       - name: Evaluate frozen synthetic benchmark
         run: PYTHONPATH=. .venv/bin/python ../evaluation/benchmark.py
       - name: Audit dependencies

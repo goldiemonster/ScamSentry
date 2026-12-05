@@ -1,4 +1,8 @@
 import socket
+import subprocess
+import sys
+import math
+import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -13,13 +17,13 @@ from app.providers.base import TemporaryFailure, Revoked, HistoryExpired, Unavai
 
 class Clock:
     def __init__(self):
-        self.now = time.time()
+        self.offset = 0
 
     def __call__(self):
-        return self.now
+        return time.time()+self.offset
 
     def advance(self, seconds):
-        self.now += seconds
+        self.offset += seconds
 
 
 @pytest.fixture
@@ -121,7 +125,8 @@ def test_pause_resume_revoke_delete(sim):
     assert c.delete("/account").status_code==200
     with s.store.transaction() as db:
         assert db.execute("SELECT count(*) FROM sim_connections").fetchone()[0]==0
-    assert a not in s.provider.mailboxes
+    with s.store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM sim_mailboxes WHERE account=?", (a,)).fetchone()[0]==0
 
 
 def test_no_retention_and_disconnect(sim):
@@ -208,23 +213,38 @@ def test_batch_coverage_and_latency(sim):
         rows=db.execute("SELECT latency FROM sim_results WHERE account=? ORDER BY latency",(a,)).fetchall()
         assert len(rows)==200
         assert db.execute("SELECT count(*) FROM sim_jobs WHERE status='done'").fetchone()[0]==200
-    # Wall time upper bound for every message in this batch, not production latency.
+    p95=rows[math.ceil(.95*len(rows))-1][0]
+    assert 0 < p95 < 60
     assert elapsed<60
-    print(f"PHASE3_BATCH eligible=200 processed=200 duplicate=0 wall_seconds={elapsed:.4f}")
+    print(f"PHASE3_BATCH eligible=200 processed=200 duplicate=0 wall_seconds={elapsed:.4f} p95_seconds={p95:.4f}")
 
 
-def test_restart_reports_gap_and_requires_reconnection(sim):
+def test_restart_recovers_pending_and_leased_jobs(sim):
     c,s,a,clock=sim
     connect(c)
     s.provider.inject(a)
     s.synchronize(a)
-    restarted=service.Ingestion(s.store, type(s.provider)(clock), clock)
+    s.provider.inject(a)
     with s.store.transaction() as db:
-        d=restarted.dashboard(db,a)
-        assert d["status"]=="reconnect" and d["coverage"]=="gap"
-        assert d["jobs"]=={}
-    assert not restarted.work(a)
-
+        db.execute("UPDATE sim_jobs SET status='leased',attempts=1,lease='abandoned',lease_until=?", (clock()-1,))
+    # Independent Python process, same database, no network provider.
+    program = """
+import sys
+from app.main import create_app
+app=create_app(sys.argv[1])
+s=app.state.ingestion
+s.synchronize(sys.argv[2])
+while s.work(sys.argv[2]):
+    pass
+"""
+    run=subprocess.run([sys.executable,"-c",program,str(s.store.path),a],capture_output=True,timeout=20)
+    assert run.returncode==0, run.stderr.decode()
+    d=c.get("/simulation").json()
+    assert d["status"]=="active" and d["processed"]==2
+    assert d["jobs"]=={"done":2} and len(d["assessments"])==2
+    s.synchronize(a)
+    assert not s.work(a)
+    print("PHASE3_RESTART recoverable=2 recovered=2 duplicates=0")
 
 def test_watch_renewal_and_retention_cleanup(sim):
     c,s,a,clock=sim
@@ -245,7 +265,8 @@ def test_watch_renewal_and_retention_cleanup(sim):
     with s.store.transaction() as db:
         db.execute("UPDATE accounts SET expires=0")
     s.cleanup()
-    assert a not in s.provider.mailboxes
+    with s.store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM sim_mailboxes WHERE account=?", (a,)).fetchone()[0]==0
     assert c.get("/simulation").status_code==401
 
 
@@ -273,4 +294,70 @@ def test_mailbox_limit_and_revocation_cleanup(sim):
         s.provider.inject(a)
     assert c.post("/simulation/inject",json={"fixture":0}).status_code==429
     assert c.put("/consent",json={"granted":False}).status_code==200
-    assert a not in s.provider.mailboxes
+    with s.store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM sim_mailboxes WHERE account=?", (a,)).fetchone()[0]==0
+
+
+def test_signed_notifications_replay_tamper_expiry_and_scope(sim):
+    c,s,a,clock=sim
+    connect(c)
+    seq=s.provider.inject(a)
+    with s.store.transaction() as db:
+        generation=s.active(db,a)["generation"]
+    stamp=int(clock())
+    nonce=secrets.token_hex(16)
+    body={"account":a,"generation":generation,"sequence":seq,"timestamp":stamp,"nonce":nonce,
+          "signature":s.sign_notification(a,generation,seq,stamp,nonce)}
+    assert c.post("/simulation/notification",json={**body,"signature":"0"*64}).status_code==401
+    assert c.post("/simulation/notification",json={**body,"sequence":seq+1}).status_code==401
+    assert c.post("/simulation/notification",json={**body,"account":"0"*32}).status_code==401
+    assert c.post("/simulation/notification",json=body).status_code==200
+    assert c.post("/simulation/notification",json=body).status_code==401
+    stale=stamp-61
+    nonce=secrets.token_hex(16)
+    assert c.post("/simulation/notification",json={**body,"timestamp":stale,"nonce":nonce,
+        "signature":s.sign_notification(a,generation,seq,stale,nonce)}).status_code==401
+    assert c.post("/simulation/control",json={"action":"pause"}).status_code==200
+    nonce=secrets.token_hex(16)
+    assert c.post("/simulation/notification",json={**body,"nonce":nonce,
+        "signature":s.sign_notification(a,generation,seq,stamp,nonce)}).status_code==401
+
+
+def test_background_scheduler_and_retention(tmp_path):
+    app=create_app(tmp_path/"scheduler.sqlite3",rate=1000,scheduler_interval=.02)
+    token=app.state.store.provision()
+    with TestClient(app,headers={"Authorization":"Bearer "+token}) as c:
+        assert c.put("/consent",json={"granted":True}).status_code==200
+        connect(c)
+        assert c.post("/simulation/inject",json={"fixture":0}).status_code==200
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            if c.get("/simulation").json()["processed"]==1:
+                break
+            time.sleep(.02)
+        assert c.get("/simulation").json()["processed"]==1
+        with app.state.store.transaction() as db:
+            db.execute("UPDATE sim_results SET created=0")
+            db.execute("UPDATE sim_fixtures SET received=0")
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            with app.state.store.transaction() as db:
+                if db.execute("SELECT count(*) FROM sim_fixtures").fetchone()[0]==0:
+                    break
+            time.sleep(.02)
+        assert c.get("/simulation").json()["assessments"]==[]
+        with app.state.store.transaction() as db:
+            assert db.execute("SELECT count(*) FROM sim_fixtures").fetchone()[0]==0
+    assert not app.state.scheduler.thread.is_alive()
+
+
+def test_expired_unprocessed_fixture_marks_gap(sim):
+    c,s,a,clock=sim
+    connect(c)
+    s.provider.inject(a)
+    with s.store.transaction() as db:
+        db.execute("UPDATE sim_fixtures SET received=?", (clock()-service.DAY-1,))
+    s.cleanup()
+    assert c.get("/simulation").json()["coverage"]=="gap"
+    assert s.provider.checkpoint(a)==1
+    assert s.provider.inject(a)==2

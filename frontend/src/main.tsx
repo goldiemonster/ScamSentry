@@ -52,7 +52,7 @@ function App() {
     <p aria-live="polite">{consent ? 'Consent granted' : 'Consent not confirmed'}</p></section>
     <section><label htmlFor="message">Synthetic message</label><textarea id="message" rows={7} maxLength={10000} disabled={loading} value={message} onChange={e => {setMessage(e.target.value); setResult(null)}} />
     <button disabled={!consent || !message.trim() || loading} onClick={() => action('check')}>{loading ? 'Working…' : 'Check message'}</button></section>
-    <section><h2>Simulated Gmail coverage</h2><p>Fake mailbox only. No Google connection or actual email. Click process to run a bounded synchronization and worker cycle.</p>
+    <section><h2>Simulated Gmail coverage</h2><p>Fake mailbox only. No Google connection or actual email. Background processing runs locally; Process simulated Inbox triggers an additional bounded cycle. Refresh coverage to see results.</p>
       <label><input type="checkbox" checked={scan} disabled={loading} onChange={e => setScan(e.target.checked)}/> Allow synthetic Inbox scanning</label>
       <label><input type="checkbox" checked={process} disabled={loading} onChange={e => setProcess(e.target.checked)}/> Allow synthetic server processing</label>
       <label><input type="checkbox" checked={retain} disabled={loading} onChange={e => setRetain(e.target.checked)}/> Retain minimal synthetic assessments</label>
