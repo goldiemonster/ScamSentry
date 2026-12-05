@@ -176,7 +176,7 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
             if not app.state.ingestion.active(db, user["id"]):
                 raise HTTPException(409, "Simulated connection is not active")
             try:
-                sequence = app.state.ingestion.provider.inject(user["id"], body.fixture, db)
+                sequence = app.state.ingestion.provider.inject(user["id"], body.fixture, db=db)
             except TemporaryFailure:
                 raise HTTPException(429, "Synthetic mailbox limit reached")
             generation = app.state.ingestion.active(db, user["id"])["generation"]
