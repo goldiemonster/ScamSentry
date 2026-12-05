@@ -1,0 +1,83 @@
+name: Phase 0 quality gates
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: phase0-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install resolver
+        run: python -m pip install uv==0.10.0
+      - name: Require committed Python lockfiles
+        run: git ls-files --error-unmatch requirements.lock requirements-dev.lock
+      - name: Verify locks match declared requirements
+        run: |
+          uv pip compile --universal --python-version 3.12 --generate-hashes requirements.txt -o requirements.lock
+          uv pip compile --universal --python-version 3.12 --generate-hashes -c requirements.lock requirements-dev.txt -o requirements-dev.lock
+          git diff --exit-code -- requirements.lock requirements-dev.lock
+      - name: Install locked dependencies
+        run: |
+          python -m venv .venv
+          uv pip sync --python .venv/bin/python --require-hashes requirements.lock
+          uv pip sync --python .venv/bin/python --require-hashes requirements-dev.lock
+      - name: Lint and compile
+        run: |
+          uvx ruff check --select E9,F63,F7,F82 app tests
+          .venv/bin/python -m compileall -q app tests
+      - name: Run backend tests with coverage
+        run: .venv/bin/python -m pytest -q --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=85
+      - name: Audit dependencies
+        run: |
+          uvx pip-audit --disable-pip --require-hashes -r requirements.lock
+          uvx pip-audit --disable-pip --require-hashes -r requirements-dev.lock
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Require committed npm lockfile
+        run: git ls-files --error-unmatch package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-fund
+      - name: Type check and production build
+        run: npm run build
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history for secrets
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
