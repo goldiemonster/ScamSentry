@@ -44,6 +44,8 @@ def conflict():
 
 
 class Ingestion:
+    contacts = None
+
     def __init__(self, store, provider, clock=time.time):
         self.store, self.provider, self.clock = store, provider, clock
         # Stable durable-provider epoch; old volatile connections must reconnect once.
@@ -320,6 +322,8 @@ class Ingestion:
             db.execute("DELETE FROM sim_notifications WHERE expires<=?", (now,))
             if self.alerts:
                 self.alerts.cleanup(db)
+            if self.contacts:
+                self.contacts.cleanup(db)
             self.provider.expire(db, now-DAY)
             db.execute("DELETE FROM sim_results WHERE created<=?", (now-90*DAY,))
             db.execute("DELETE FROM sim_jobs WHERE finished<=? OR (status IN ('pending','leased') AND received<=?)",
@@ -371,6 +375,10 @@ class Ingestion:
                     self.alerts.reminders(account)
                 except Exception:
                     self.record_cycle_error(account)
+        if self.contacts:
+            for _ in range(20):
+                if not self.contacts.work():
+                    break
         self.last_cycle=self.clock()
         return accounts[-1] if accounts else ""
 

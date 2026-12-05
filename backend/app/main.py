@@ -18,6 +18,8 @@ from app.providers.simulated import SimulatedProvider
 from app.providers.base import TemporaryFailure
 from app.alerts.service import Alerts
 from app.alerts.api import router as alert_router
+from app.trusted_contacts.api import router as contact_router
+from app.trusted_contacts.service import TrustedContacts
 
 
 class Message(BaseModel):
@@ -96,6 +98,9 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
     app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
     app.state.alerts = Alerts(app.state.store, clock)
+    app.state.contacts = TrustedContacts(app.state.store, app.state.alerts, clock)
+    app.state.alerts.contacts = app.state.contacts
+    app.state.ingestion.contacts = app.state.contacts
     app.state.ingestion.alerts = app.state.alerts
     app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -118,6 +123,7 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
         return values[0]
 
     app.include_router(alert_router(app.state.store,app.state.alerts,credentials))
+    app.include_router(contact_router(app.state.store, app.state.contacts, credentials))
 
     @app.get("/health")
     def health():

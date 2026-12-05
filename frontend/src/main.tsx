@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import { AlertsPanel, type AlertState } from './Alerts'
+import { TrustedContacts } from './TrustedContacts'
 
 type Finding = { reason: string; points: number }
 type Result = { risk_level: string; findings: Finding[]; recommendation: string; disclaimer: string }
@@ -13,6 +14,7 @@ const date = (v: number | null) => v === null ? 'Not yet recorded' : new Date(v*
 
 function App() {
   const [token, setToken] = useState('')
+  const [replacementKey, setReplacementKey] = useState('')
   const [message, setMessage] = useState('URGENT! Your account suspended. Click this link and pay with a gift card: https://example.invalid')
   const [result, setResult] = useState<Result | null>(null)
   const [consent, setConsent] = useState<boolean | null>(null)
@@ -41,7 +43,7 @@ function App() {
     if(kind==='revoke'||kind==='delete')setAlertData(null)
     try {
       if (kind === 'check') setResult(await request('/analyze', 'POST', { text: message }))
-      else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setConsent(null); setMessage(''); setCoverage(null);setAlertData(null); setScan(false); setProcess(false); setRetain(false) }
+      else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setReplacementKey(''); setConsent(null); setMessage(''); setCoverage(null);setAlertData(null); setScan(false); setProcess(false); setRetain(false) }
       else { await request('/consent', 'PUT', { granted: kind === 'grant' }); if (kind === 'revoke') setMessage(''); await refresh() }
     } catch (e) { setError(kind === 'revoke' || kind === 'delete' ? 'Action not confirmed. Refresh server status before retrying.' : e instanceof Error ? e.message : 'Request failed'); setConsent(null); setCoverage(null);setAlertData(null) }
     finally { setLoading(false) }
@@ -74,7 +76,7 @@ function App() {
   }
   const connected = coverage?.status === 'active' || coverage?.status === 'paused'
   return <main><h1>ScamSentry</h1><p>Local synthetic-message prototype. Never enter real private communications.</p>
-    <section aria-labelledby="account-heading"><h2 id="account-heading">Local account</h2><label htmlFor="token">Local access token</label><input id="token" type="password" autoComplete="off" disabled={loading} value={token} onChange={e => {setToken(e.target.value); setConsent(null); setResult(null); setCoverage(null);setAlertData(null); setMessage(''); setScan(false); setProcess(false); setRetain(false); setError('')}} />
+    <section aria-labelledby="account-heading"><h2 id="account-heading">Local account</h2><label htmlFor="token">Local access token</label><input id="token" type="password" autoComplete="off" disabled={loading} value={token} onChange={e => {setToken(e.target.value); setReplacementKey(''); setConsent(null); setResult(null); setCoverage(null);setAlertData(null); setMessage(''); setScan(false); setProcess(false); setRetain(false); setError('')}} />
     <p>Consent allows transient analysis of synthetic text only. Withdraw consent or delete your local account at any time.</p>
     <button disabled={!token || loading} onClick={() => simulate('status')}>Refresh server status</button>
     <button disabled={!token || loading} onClick={() => action('grant')}>Grant analysis consent</button>
@@ -113,7 +115,17 @@ function App() {
         {coverage.assessments.length ? <ul>{coverage.assessments.map((a,i) => <li key={i}>{a.risk_level}: {a.evidence_ids.join(', ') || 'No evidence IDs'}; detector {a.engine_version || 'unknown'}; {a.assessment_status || 'unknown'}</li>)}</ul> : <p>No retained assessments.</p>}
       </>}
     </section>
-    <AlertsPanel key={token} data={alertData} loading={loading} enabled={coverage?.status==='active'&&coverage.permissions.retain&&consent===true} act={alertAction} changePage={alertPage}/>
+    <AlertsPanel key={'alerts:' + token} data={alertData} loading={loading} enabled={coverage?.status==='active'&&coverage.permissions.retain&&consent===true} act={alertAction} changePage={alertPage}/>
+    {replacementKey && <section aria-labelledby="new-key-heading">
+      <h2 id="new-key-heading">New local keys</h2>
+      <p>The current access token has been updated. Record both new keys securely before you leave this page.</p>
+      <p>Access token <code className="contact-code">{token}</code></p>
+      <p>Separate confirmation key <code className="contact-code">{replacementKey}</code></p>
+      <button onClick={() => setReplacementKey('')}>Hide new keys</button>
+    </section>}
+    <TrustedContacts key={'contacts:' + token} token={token} alerts={alertData?.items ?? []} onRotate={(bearer, key) => {
+      setToken(bearer); setReplacementKey(key); setConsent(null); setCoverage(null); setAlertData(null); setResult(null); setMessage('')
+    }}/>
     {error && <p role="alert">{error}</p>}
     {result && <section aria-live="polite" aria-labelledby="result-heading"><h2 id="result-heading">{result.risk_level === 'unable' ? 'Unable to assess' : 'Risk: ' + result.risk_level.toUpperCase()}</h2><p>{result.recommendation}</p><h3>Warning signs</h3>{result.findings.length ? <ul>{result.findings.map(f => <li key={f.reason}>{f.reason}</li>)}</ul> : <p>No strong warning signs found.</p>}<p>{result.disclaimer}</p></section>}</main>
 }
