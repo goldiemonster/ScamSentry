@@ -83,7 +83,7 @@ class Ingestion:
             # grants; fail closed rather than fabricate consent or provenance.
             for row in db.execute("SELECT account FROM sim_connections WHERE policy<>?",(POLICY,)).fetchall():
                 self.stop(db,row["account"],"revoked")
-                db.execute("UPDATE sim_connections SET status='reconnect',coverage='gap',policy=? WHERE account=?",(POLICY,row["account"]))
+                db.execute("UPDATE sim_connections SET status='reconnect',coverage='gap',policy=?,processed=0,retain=0,last_sync=NULL,last_processed=NULL,failure_count=0 WHERE account=?",(POLICY,row["account"]))
             db.execute("DELETE FROM sim_pending WHERE account IN (SELECT account FROM sim_connections WHERE policy<>?)",(POLICY,))
             # Legacy pending authorizations with no connection cannot prove v2 consent.
             # Version pending state separately, including across process restart.
@@ -101,10 +101,11 @@ class Ingestion:
 
     def record_permissions(self, db, account, scanning, processing, retain, reason):
         old=self.permissions(db,account)
+        first=old["updated"] is None
         now=self.clock()
         desired={"scanning":bool(scanning),"processing":bool(processing),"retain":bool(retain)}
         for key,value in desired.items():
-            if old[key]!=value:
+            if old[key]!=value or (first and reason=="authorize"):
                 db.execute("INSERT INTO sim_permission_events(account,permission,granted,policy,recorded,reason) VALUES(?,?,?,?,?,?)",
                            (account,key,int(value),POLICY,now,reason))
         db.execute("""INSERT INTO sim_permissions VALUES(?,?,?,?,?,?)
@@ -170,6 +171,7 @@ class Ingestion:
         db.execute("DELETE FROM sim_jobs WHERE account=?", (account,))
         if status in ("revoked","disconnected"):
             self.record_permissions(db,account,False,False,False,status)
+            db.execute("UPDATE sim_connections SET retain=0 WHERE account=?",(account,))
             db.execute("DELETE FROM sim_results WHERE account=?", (account,))
             self.provider.clear(account, db)
 

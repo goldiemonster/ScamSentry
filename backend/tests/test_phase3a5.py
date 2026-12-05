@@ -151,3 +151,11 @@ def test_legacy_permissions_fail_closed(sim):
         assert d["status"]=="reconnect" and not d["permissions"]["scanning"]
         assert not d["assessments"]
     assert not restarted.state.ingestion.work(a)
+
+
+def test_explicit_initial_retention_denial_audited(sim):
+    c,s,a,clock=sim
+    pending=c.post("/simulation/authorize",json={"scanning":True,"processing":True,"retain":False}).json()
+    assert callback(c,pending["state"]).status_code==200
+    with s.store.transaction(read_only=True) as db:
+        assert [tuple(r) for r in db.execute("SELECT permission,granted FROM sim_permission_events ORDER BY id")]==[("scanning",1),("processing",1),("retain",0)]
