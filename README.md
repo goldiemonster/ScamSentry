@@ -33,3 +33,5 @@ CI requires committed lockfiles and runs tests, builds and security checks witho
 Paste the local token into the UI and explicitly grant synthetic analysis consent. See [threat model](docs/threat-model.md).
 
 Local maintenance: run `python -m app.security --purge-expired` to remove expired accounts and their consent events. Use a private database directory and OS permissions. No remote deployment is supported.
+
+Current architecture and Phase 3A.5 behavior: [architecture](docs/architecture.md), [hardening](docs/phase3a5-hardening.md). Legacy simulated mailbox connections must be explicitly reauthorized after the permission-policy migration. Use the server status refresh to confirm effective permissions. CI also verifies main pushes and runs a local browser/axe test; branch protection remains owner-controlled.
