@@ -1,13 +1,30 @@
+import os
 import re
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+from app.security import Store, authenticate
+from app.limits import RequestLimits
 
-app = FastAPI(title="ScamSentry", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
 class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=10000)
+
+    @field_validator("text")
+    @classmethod
+    def nonblank(cls, value):
+        if not value.strip():
+            raise ValueError("Blank message")
+        return value
+
+
+class Consent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    granted: bool
+
 
 RULES = [
     (r"\b(urgent|immediately|act now|final warning)\b", 15, "Urgency or pressure"),
@@ -19,12 +36,8 @@ RULES = [
     (r"https?://[^\s]+", 10, "Contains a link; verify independently"),
 ]
 
-@app.get("/health")
-def health():
-    return {"status": "ok"}
 
-@app.post("/analyze")
-def analyze(message: Message):
+def score_message(message):
     findings = [{"reason": reason, "points": points} for pattern, points, reason in RULES if re.search(pattern, message.text, re.IGNORECASE)]
     score = min(100, sum(f["points"] for f in findings))
     level = "high" if score >= 60 else "medium" if score >= 25 else "low"
@@ -33,3 +46,51 @@ def analyze(message: Message):
                       "No strong rule matches. This does not establish that the message is safe.")
     return {"risk_score": score, "risk_level": level, "findings": findings, "recommendation": recommendation,
             "disclaimer": "Uncalibrated heuristic score, not a probability. False positives and missed scams are possible."}
+
+
+def create_app(path=None, rate=60):
+    app = FastAPI(title="ScamSentry", version="0.2.0")
+    app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
+    app.add_middleware(RequestLimits, rate=rate)
+    app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                       allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"detail": "Invalid request"}, status_code=422)
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/consent")
+    def get_consent(authorization: str | None = Header(default=None)):
+        with app.state.store.transaction() as db:
+            return {"granted": bool(authenticate(db, authorization)["consent"])}
+
+    @app.put("/consent")
+    def set_consent(consent: Consent, authorization: str | None = Header(default=None)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            db.execute("UPDATE accounts SET consent=? WHERE id=?", (int(consent.granted), user["id"]))
+            return {"granted": consent.granted}
+
+    @app.delete("/account")
+    def delete_account(authorization: str | None = Header(default=None)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            db.execute("DELETE FROM accounts WHERE id=?", (user["id"],))
+            return {"deleted": True}
+
+    @app.post("/analyze")
+    def analyze(message: Message, authorization: str | None = Header(default=None)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            if not user["consent"]:
+                raise HTTPException(403, "Consent required")
+            return score_message(message)
+
+    return app
+
+
+app = create_app()

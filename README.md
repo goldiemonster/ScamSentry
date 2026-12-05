@@ -13,6 +13,7 @@ python -m venv .venv
 # Activate .venv (Windows: .venv\Scripts\activate)
 uv pip sync --require-hashes requirements-dev.lock
 python -m pytest -q --cov=app --cov-branch
+python -m app.security # locally provision a 24-hour token; keep private
 uvicorn app.main:app --reload
 ```
 
@@ -27,4 +28,6 @@ npm run dev
 Open http://localhost:5173. Vite proxies /api to http://127.0.0.1:8000.
 CI requires committed lockfiles and runs tests, builds and security checks without deploying.
 
-**Safety:** heuristic risk scores are not probabilities or proof of safety. Use synthetic messages only; no authentication, production controls, Gmail or SMS access are implemented. Do not expose development servers publicly. See [SECURITY.md](SECURITY.md).
+**Safety:** heuristic risk scores are not probabilities or proof of safety. Use synthetic messages only; local token authentication and consent are implemented; production identity, Gmail and SMS access are not implemented. Do not expose development servers publicly. See [SECURITY.md](SECURITY.md).
+
+Paste the local token into the UI and explicitly grant synthetic analysis consent. See [threat model](docs/threat-model.md).
