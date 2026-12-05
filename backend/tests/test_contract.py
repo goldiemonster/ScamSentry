@@ -1,5 +1,6 @@
 """Synthetic-only contract tests; no external services or credentials."""
 import pytest
+from app.detection.baseline import assess as baseline
 
 
 
@@ -25,7 +26,23 @@ def test_maximum_message_length(secured):
         ("urgent gift card password account suspended click this link prize https://example.invalid", 100, "high"),
     ],
 )
-def test_current_scoring_contract(secured, message, score, level):
+def test_frozen_baseline_scoring_contract(message, score, level):
+    result = baseline(message)
+    assert result["risk_score"] == score
+    assert result["risk_level"] == level
+
+
+@pytest.mark.parametrize(
+    ("message", "score", "level"),
+    [
+        ("urgent", 10, "unable"),
+        ("gift card", 40, "medium"),
+        ("urgent gift card account suspended", 80, "high"),
+        ("URGENT URGENT", 10, "low"),
+        ("urgent gift card password account suspended click this link prize https://example.invalid", 100, "high"),
+    ],
+)
+def test_v2_scoring_contract(secured, message, score, level):
     response = secured.post("/analyze", json={"text": message})
     assert response.status_code == 200
     result = response.json()
