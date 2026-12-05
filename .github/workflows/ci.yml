@@ -54,8 +54,8 @@ jobs:
         run: PYTHONPATH=. .venv/bin/python ../evaluation/diagnose_2c.py
       - name: Trace remaining challenge errors
         run: PYTHONPATH=. .venv/bin/python ../evaluation/diagnose_2d.py
-      - name: Enforce cross-benchmark severity gates
-        run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2d.py
+      - name: Enforce cross-benchmark severity gates (all six partitions)
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2e.py
       - name: Audit dependencies
         if: always()
         run: |

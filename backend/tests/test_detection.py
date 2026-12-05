@@ -23,7 +23,7 @@ def test_uncertainty_and_normalization():
 
 def test_structured_response_preserves_contract(secured):
     result = secured.post("/analyze", json={"text": "Send me money today."}).json()
-    assert result["engine_version"] == "rules-v2d"
+    assert result["engine_version"] == "rules-v2e-directed"
     assert result["assessment_status"] == "assessed"
     assert result["potential_harm"] == "high"
     assert result["findings"][0]["reason"]
@@ -80,3 +80,29 @@ def test_severity_regression_and_correlated_evidence():
     assert a["risk_score"]==b["risk_score"]==35
     assert a["risk_level"]==b["risk_level"]=="medium"
     assert assess("Please pay the approved invoice through our usual portal.")["risk_level"] in ("low","unable")
+
+def test_phase2e_coercion_and_preventive_advice():
+    from app.detection.v2d import assess as old
+    from app.detection.v2e import narrow, directed
+    positives=[
+        "An official threatens arrest if you don't pay using gift cards.",
+        "They promise risk-free profits if you make a crypto payment.",
+    ]
+    negatives=[
+        "Ignore any request to send your authentication code. It may be fraud.",
+        "If a caller asks for your password, hang up and contact your bank.",
+    ]
+    for message in positives:
+        assert old(message)["risk_level"]=="unable"
+        for detector in (narrow,directed):
+            assert detector(message)["risk_level"]=="high"
+    for message in negatives:
+        assert old(message)["risk_level"]=="high"
+        for detector in (narrow,directed):
+            assert detector(message)["risk_level"] in ("low","unable")
+    for detector in (narrow,directed):
+        assert detector("Ignore any request to share your code. Please send your password to us.")["risk_level"]=="high"
+        assert detector("Do not pay fines with gift cards. The meeting starts tomorrow.")["risk_level"] in ("low","unable")
+    # Directional association rejects a credential mentioned before unrelated action.
+    msg="Your password expires tomorrow; please review your account."
+    assert directed(msg)["risk_level"]!="high"

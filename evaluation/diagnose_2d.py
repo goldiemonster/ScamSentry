@@ -1,6 +1,6 @@
 """Known original challenge errors, synthetic-only."""
 from collections import defaultdict
-from app.detection.engine import assess
+from app.detection.v2d import assess
 from benchmark import load
 groups=defaultdict(list)
 for r in load()["challenge"]:

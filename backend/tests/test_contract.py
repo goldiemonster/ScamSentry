@@ -63,6 +63,6 @@ def test_v2d_api_contract(secured,message,level):
     assert response.status_code==200
     result=response.json()
     assert result["risk_level"]==level
-    assert result["engine_version"]=="rules-v2d"
+    assert result["engine_version"]=="rules-v2e-directed"
     assert isinstance(result["findings"],list)
     assert "not a probability" in result["disclaimer"]

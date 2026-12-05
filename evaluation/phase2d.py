@@ -42,7 +42,7 @@ def main():
                "high_fpr":new["high_fpr"]<=.01,
                "macro_f1":new["macro_f1"]>=.85,
                "p95_ms":new["p95_ms"]<=500}
-        report[name]={"v2c":old,"v2d":new,"gates":gates}
+        report[name]={"v2c":old,"active":new,"gates":gates}
     print("PHASE2D_REPORT "+json.dumps({"counts":counts,"sha256":canonical(d),"results":report},sort_keys=True),flush=True)
     if not all(all(v["gates"].values()) for v in report.values()):
         raise SystemExit("Cross-benchmark release gates failed")
