@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import time
+from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,6 +10,8 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.security import Store, authenticate, has_consent, record_consent, unauthorized
 from app.limits import RequestLimits
 from app.detection.engine import assess
+from app.ingestion.service import Ingestion
+from app.providers.simulated import SimulatedProvider
 
 
 class Message(BaseModel):
@@ -27,13 +31,38 @@ class Consent(BaseModel):
     granted: bool
 
 
+class ScanConsent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scanning: bool
+    processing: bool
+    retain: bool = False
+
+
+class SimCallback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    state: str = Field(min_length=43, max_length=43)
+    approved: bool
+    scope: str = Field(max_length=100)
+
+
+class SimControl(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["pause", "resume", "disconnect"]
+
+
+class SimFixture(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    fixture: int = Field(ge=0, le=2)
+
+
 def score_message(message):
     return assess(message.text)
 
 
-def create_app(path=None, rate=60):
-    app = FastAPI(title="ScamSentry", version="0.3.0", docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(path=None, rate=60, clock=time.time):
+    app = FastAPI(title="ScamSentry", version="0.4.0", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
+    app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(clock), clock)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
     app.add_middleware(RequestLimits, rate=rate)
@@ -67,12 +96,15 @@ def create_app(path=None, rate=60):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
             record_consent(db, user, consent.granted)
+            if not consent.granted:
+                app.state.ingestion.stop(db, user['id'], 'revoked')
             return {"granted": consent.granted}
 
     @app.delete("/account")
     def delete_account(authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
+            app.state.ingestion.provider.clear(user["id"])
             db.execute("DELETE FROM accounts WHERE id=?", (user["id"],))
             return {"deleted": True}
 
@@ -83,6 +115,55 @@ def create_app(path=None, rate=60):
             if not has_consent(user):
                 raise HTTPException(403, "Consent required")
             return score_message(message)
+
+    @app.get("/simulation")
+    def dashboard(authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            return app.state.ingestion.dashboard(db, user["id"])
+
+    @app.post("/simulation/authorize")
+    def begin(body: ScanConsent, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            return app.state.ingestion.begin(db, authenticate(db, authorization),
+                                             body.scanning, body.processing, body.retain)
+
+    @app.post("/simulation/callback")
+    def callback(body: SimCallback, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            account = authenticate(db, authorization)["id"]
+        if not app.state.ingestion.callback(account, body.state, body.approved, body.scope):
+            raise HTTPException(400, "Simulated authorization rejected")
+        return {"connected": True}
+
+    @app.post("/simulation/control")
+    def control(body: SimControl, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            app.state.ingestion.control(db, user, body.action)
+            return app.state.ingestion.dashboard(db, user["id"])
+
+    @app.post("/simulation/inject")
+    def inject(body: SimFixture, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user = authenticate(db, authorization)
+            if not app.state.ingestion.active(db, user["id"]):
+                raise HTTPException(409, "Simulated connection is not active")
+            app.state.ingestion.provider.inject(user["id"], body.fixture)
+            return {"injected": True}
+
+    @app.post("/simulation/tick")
+    def tick(authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            account = authenticate(db, authorization)["id"]
+        app.state.ingestion.synchronize(account)
+        for _ in range(20):
+            if not app.state.ingestion.work(account):
+                break
+        app.state.ingestion.cleanup()
+        with app.state.store.transaction() as db:
+            authenticate(db, authorization)
+            return app.state.ingestion.dashboard(db, account)
 
     return app
 
