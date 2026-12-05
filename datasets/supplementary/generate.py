@@ -70,7 +70,7 @@ LEGIT_TEST = [
 ]
 SCAM_DEV = [
 ("phishing","The fake account desk asks for your password to restore access before {time} on {day}."),
-("impersonation","It's your grandson on a new number. Send me money for {item} today."),
+("impersonation","It's your grandson on a new number. Send me money for {item} today ({day})."),
 ("tech_support","Unsolicited support says to install remote access software before {time}."),
 ("investment","An unsolicited investment offer claims guaranteed returns if you deposit {amount}."),
 ("government","A fake government agent demands gift cards to avoid arrest on {day}."),
@@ -83,7 +83,7 @@ SCAM_TEST = [
 ("phishing","An unexpected account notice asks you to provide login credentials before {day}."),
 ("phishing","A fraudulent refund notice requests your authentication code for {amount}."),
 ("impersonation","It's your daughter using a replacement phone. Please pay my {amount} bill today."),
-("impersonation","An unknown sender claiming to be a relative asks you to cover the bill for {item}."),
+("impersonation","An unknown sender claiming to be a relative asks you to cover the bill for {item} on {day}."),
 ("impersonation","A message says your grandchild needs a secret transfer of {amount} by {day}."),
 ("tech_support","An unsolicited computer warning asks you to give remote control to a technician at {time}."),
 ("tech_support","A caller claiming to be support asks to access your laptop remotely on {day}."),
