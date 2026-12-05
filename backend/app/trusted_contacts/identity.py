@@ -6,7 +6,7 @@ import re
 from fastapi import HTTPException
 from app.security import digest
 
-ACTIONS=frozenset(("confirm","expand","automatic","resume","rotate","enable","share"))
+ACTIONS=frozenset(("invite","accept","confirm","automatic","resume","rotate","enable","share"))
 TOKEN=re.compile(r"[A-Za-z0-9_-]{43}")
 
 class Identity:
@@ -20,7 +20,9 @@ class Identity:
                 token_hash TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES contact_security(account) ON DELETE CASCADE,
                 generation INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, expires REAL NOT NULL)""")
 
-    def provision(self,account):
+    def provision(self,account, *, lifetime_days=None):
+        if lifetime_days is not None and (type(lifetime_days) is not int or not 1 <= lifetime_days <= 7):
+            raise ValueError("Synthetic account lifetime must be one to seven days")
         secret=secrets.token_urlsafe(32)
         with self.store.transaction() as db:
             if not db.execute("SELECT 1 FROM accounts WHERE id=? AND expires>?",(account,self.clock())).fetchone():
@@ -28,6 +30,9 @@ class Identity:
             if db.execute("SELECT 1 FROM contact_security WHERE account=?",(account,)).fetchone():
                 raise HTTPException(409,"Already provisioned")
             db.execute("INSERT INTO contact_security VALUES(?,?,1)",(account,digest(secret)))
+            if lifetime_days is not None:
+                db.execute("UPDATE accounts SET expires=? WHERE id=?",
+                           (int(self.clock()) + lifetime_days * 86400, account))
         return secret
 
     def issue(self,db,account,secret,action,target):
@@ -42,7 +47,7 @@ class Identity:
         return token
 
     def consume(self,db,account,token,action,target):
-        if not TOKEN.fullmatch(token):
+        if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise HTTPException(403,"Authorization required")
         row=db.execute("""SELECT c.token_hash FROM contact_challenges c JOIN contact_security s ON s.account=c.account
             JOIN accounts a ON a.id=c.account WHERE c.token_hash=? AND c.account=? AND c.action=? AND c.target=?

@@ -2,3 +2,18 @@
 body{margin:0}main{box-sizing:border-box}section{overflow-wrap:anywhere}input[type=password]{width:100%;box-sizing:border-box;padding:12px;font:inherit;border:2px solid #8293a9;border-radius:8px}input[type=checkbox]{width:24px;height:24px;vertical-align:middle;margin-right:8px}button{margin-right:8px;min-height:44px}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #162338;outline-offset:3px}fieldset{min-width:0;border:2px solid #8293a9;padding:16px}legend{font-weight:700}dt{font-weight:700}dd{margin:0 0 12px} @media(max-width:480px){main{margin:0;padding:12px}section{padding:16px}button{width:100%;margin-right:0}}
 
 .alert-item{border:2px solid #8293a9;border-radius:10px;padding:16px;margin:16px 0;background:#fff;color:#182638}.alert-item h3{font-size:24px}section[aria-labelledby=alerts-heading]{font-size:18px}section[aria-labelledby=alerts-heading] input:not([type=checkbox]),section[aria-labelledby=alerts-heading] select{max-width:100%;min-height:44px;font:inherit;box-sizing:border-box;padding:8px}section[aria-labelledby=alerts-heading] button{min-height:44px;min-width:44px}
+
+.contact-code { overflow-wrap: anywhere; }
+section[aria-labelledby=contact-heading] input:not([type=checkbox]),
+section[aria-labelledby=contact-heading] select {
+  width: 100%;
+  min-height: 44px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  font: inherit;
+}
+section[aria-labelledby=contact-heading] select:focus-visible {
+  outline: 3px solid #162338;
+  outline-offset: 3px;
+}

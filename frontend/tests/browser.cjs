@@ -1,6 +1,7 @@
 // Real local backend + browser, fixed synthetic fixtures only.
 const {createRequire}=require('node:module')
 const assert=require('node:assert/strict')
+const {runContactFlow}=require('./contact-flow.cjs')
 const {spawn,execFileSync}=require('node:child_process')
 const {mkdtempSync,rmSync}=require('node:fs')
 const os=require('node:os')
@@ -22,7 +23,7 @@ async function run(){
   let browser
   try{
     const token=execFileSync(py,['-m','app.security'],{cwd:path.join(root,'backend'),env,encoding:'utf8'}).trim()
-    children.push(spawn(py,['-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8000','--no-access-log','--no-proxy-headers'],{cwd:path.join(root,'backend'),env,stdio:'ignore'}))
+    children.push(spawn(py,['-c','from app.main import create_app; import uvicorn; uvicorn.run(create_app(rate=1000, scheduler_interval=1.0), host="127.0.0.1", port=8000, access_log=False, proxy_headers=False)'],{cwd:path.join(root,'backend'),env,stdio:'ignore'}))
     children.push(spawn('node',['node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5173','--strictPort'],{cwd:path.join(root,'frontend'),stdio:'ignore'}))
     await wait('http://127.0.0.1:8000/ready'); await wait('http://127.0.0.1:5173')
     browser=await chromium.launch({headless:true})
@@ -74,6 +75,17 @@ async function run(){
     await page.getByText('Alert permissions and inbox not confirmed. Refresh server status.',{exact:true}).waitFor()
     console.log('PHASE4A_BROWSER alert consent, review, acknowledgement, preferences, retention purge, 320/390px; serious/critical axe violations=0')
     console.log('PHASE3A5_BROWSER consent lifecycle, failure state, keyboard, mobile layout; serious/critical axe violations=0')
+    await runContactFlow(browser,axe,()=>JSON.parse(execFileSync(py,['-c',`
+import json, os
+from app.security import Store, authenticate
+from app.trusted_contacts.identity import Identity
+store=Store(os.environ['SCAMSENTRY_DB'])
+bearer=store.provision()
+with store.transaction(read_only=True) as db:
+    address=authenticate(db,'Bearer '+bearer)['id']
+print(json.dumps(dict(bearer=bearer,address=address,secret=Identity(store).provision(address))))
+`],{cwd:path.join(root,'backend'),env,encoding:'utf8'})))
+
   } finally {
     if(browser)await browser.close()
     for(const child of children)child.kill('SIGTERM')
