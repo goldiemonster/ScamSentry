@@ -1,9 +1,16 @@
-from .preprocessing import normalize, insufficient
-from .rules import findings
-from .policy import assessment
+from .preprocessing import normalize
+from .v2 import assess as assess_v2
+from .uncertainty import uncertainty_reason
+from .policy import GUIDANCE
 
 
 def assess(text):
-    text = normalize(text)
-    evidence = findings(text)
-    return assessment(evidence, sum(f.points for f in evidence), insufficient(text) or (not evidence and len(text.split()) < 8))
+    result = assess_v2(text)
+    reason = uncertainty_reason(normalize(text), result)
+    result["engine_version"] = "rules-v2b"
+    result["uncertainty_reason"] = reason
+    if reason:
+        result["risk_level"] = "unable"
+        result["assessment_status"] = "unable_to_assess"
+        result["recommendation"] = GUIDANCE["unable"]
+    return result

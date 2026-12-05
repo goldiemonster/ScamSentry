@@ -23,8 +23,24 @@ def test_uncertainty_and_normalization():
 
 def test_structured_response_preserves_contract(secured):
     result = secured.post("/analyze", json={"text": "Send me money today."}).json()
-    assert result["engine_version"] == "rules-v2"
+    assert result["engine_version"] == "rules-v2b"
     assert result["assessment_status"] == "assessed"
     assert result["potential_harm"] == "high"
     assert result["findings"][0]["reason"]
     assert "not a probability" in result["disclaimer"]
+
+
+def test_v2b_uncertainty_preserves_actionable_evidence():
+    from app.detection.v2 import assess as previous
+    ambiguous = "Please review the account request when you have a moment."
+    assert previous(ambiguous)["risk_level"] == "low"
+    result = assess(ambiguous)
+    assert result["risk_level"] == "unable"
+    assert result["uncertainty_reason"] == "unverified_request"
+    assert assess("Never share your password, but someone asks you to review a request.")["risk_level"] == "unable"
+    strong = "Please send your password to confirm the account request."
+    assert assess(strong)["risk_level"] == "high"
+    assert assess("Send me money today.")["risk_level"] == "medium"
+    assert assess("Your daughter called to say dinner is ready.")["risk_level"] == "unable"
+    assert assess("See you at the park on Saturday afternoon.")["risk_level"] == "low"
+    assert assess("確認してください。")["uncertainty_reason"] == "insufficient_text"

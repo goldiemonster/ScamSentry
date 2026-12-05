@@ -46,6 +46,8 @@ jobs:
         run: .venv/bin/python -m pytest -q -s tests/test_simulation.py::test_batch_coverage_and_latency tests/test_simulation.py::test_restart_recovers_pending_and_leased_jobs
       - name: Evaluate frozen synthetic benchmark
         run: PYTHONPATH=. .venv/bin/python ../evaluation/benchmark.py
+      - name: Evaluate supplementary synthetic corpus
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/supplementary.py
       - name: Audit dependencies
         run: |
           uvx pip-audit --disable-pip --require-hashes -r requirements.lock
