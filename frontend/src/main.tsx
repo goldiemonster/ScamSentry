@@ -35,6 +35,6 @@ function App() {
     <section><label htmlFor="message">Synthetic message</label><textarea id="message" rows={7} maxLength={10000} disabled={loading} value={message} onChange={e => {setMessage(e.target.value); setResult(null)}} />
     <button disabled={!consent || !message.trim() || loading} onClick={() => action('check')}>{loading ? 'Working…' : 'Check message'}</button></section>
     {error && <p role="alert">{error}</p>}
-    {result && <section aria-live="polite"><h2>Risk: {result.risk_level.toUpperCase()} ({result.risk_score}/100)</h2><p>{result.recommendation}</p><h3>Warning signs</h3>{result.findings.length ? <ul>{result.findings.map(f => <li key={f.reason}>{f.reason}</li>)}</ul> : <p>No rule matches.</p>}<p>{result.disclaimer}</p></section>}</main>
+    {result && <section aria-live="polite"><h2>{result.risk_level === 'unable' ? 'Unable to assess' : 'Risk: ' + result.risk_level.toUpperCase()}</h2><p>{result.recommendation}</p><h3>Warning signs</h3>{result.findings.length ? <ul>{result.findings.map(f => <li key={f.reason}>{f.reason}</li>)}</ul> : <p>No strong warning signs found.</p>}<p>{result.disclaimer}</p></section>}</main>
 }
 createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>)
