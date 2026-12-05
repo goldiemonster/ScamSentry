@@ -3,7 +3,7 @@ import json
 import secrets
 import time
 from fastapi import HTTPException
-from app.security import digest, has_consent
+from app.security import CONSENT_VERSION, digest, has_consent
 from app.providers.base import TemporaryFailure, Revoked, HistoryExpired, Unavailable
 from app.detection.engine import assess
 
@@ -84,7 +84,7 @@ class Ingestion:
         return db.execute("""SELECT c.* FROM sim_connections c JOIN accounts a ON a.id=c.account
           WHERE c.account=? AND c.status='active' AND c.epoch=? AND c.policy=?
           AND a.consent=1 AND a.consent_version=? AND a.expires>?""",
-          (account,self.epoch,POLICY,"synthetic-analysis-v1",self.clock())).fetchone()
+          (account,self.epoch,POLICY,CONSENT_VERSION,self.clock())).fetchone()
 
     def stop(self, db, account, status):
         db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
@@ -93,6 +93,7 @@ class Ingestion:
         db.execute("DELETE FROM sim_jobs WHERE account=?", (account,))
         if status in ("revoked","disconnected"):
             db.execute("DELETE FROM sim_results WHERE account=?", (account,))
+            self.provider.clear(account)
 
     def control(self, db, user, action):
         account=user["id"]
@@ -131,7 +132,7 @@ class Ingestion:
                 db.execute("UPDATE sim_connections SET cursor=?, coverage=? WHERE account=?",
                            (cursor,"gap" if gap else "catching_up" if len(refs)==PAGE else "current",account))
             except TemporaryFailure:
-                db.execute("UPDATE sim_connections SET coverage='degraded' WHERE account=?", (account,))
+                db.execute("UPDATE sim_connections SET coverage=CASE WHEN coverage='gap' THEN 'gap' ELSE 'degraded' END WHERE account=?", (account,))
             except Revoked:
                 self.stop(db,account,"revoked")
 
@@ -210,6 +211,7 @@ class Ingestion:
             db.execute("DELETE FROM sim_jobs WHERE finished<=? OR (status IN ('pending','leased') AND received<=?)",
                        (now-7*DAY,now-DAY))
             db.execute("DELETE FROM accounts WHERE expires<=?", (now,))
+            self.provider.prune({r[0] for r in db.execute("SELECT id FROM accounts")})
 
     def dashboard(self, db, account):
         c=db.execute("SELECT * FROM sim_connections WHERE account=?", (account,)).fetchone()

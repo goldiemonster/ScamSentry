@@ -211,3 +211,66 @@ def test_batch_coverage_and_latency(sim):
     # Wall time upper bound for every message in this batch, not production latency.
     assert elapsed<60
     print(f"PHASE3_BATCH eligible=200 processed=200 duplicate=0 wall_seconds={elapsed:.4f}")
+
+
+def test_restart_reports_gap_and_requires_reconnection(sim):
+    c,s,a,clock=sim
+    connect(c)
+    s.provider.inject(a)
+    s.synchronize(a)
+    restarted=service.Ingestion(s.store, type(s.provider)(clock), clock)
+    with s.store.transaction() as db:
+        d=restarted.dashboard(db,a)
+        assert d["status"]=="reconnect" and d["coverage"]=="gap"
+        assert d["jobs"]=={}
+    assert not restarted.work(a)
+
+
+def test_watch_renewal_and_retention_cleanup(sim):
+    c,s,a,clock=sim
+    connect(c)
+    s.provider.inject(a)
+    s.synchronize(a)
+    assert s.work(a)
+    with s.store.transaction() as db:
+        db.execute("UPDATE sim_connections SET watch_until=?", (clock()-1,))
+    s.synchronize(a)
+    with s.store.transaction() as db:
+        assert db.execute("SELECT watch_until FROM sim_connections").fetchone()[0]>clock()
+        db.execute("UPDATE sim_results SET created=?", (clock()-91*service.DAY,))
+        db.execute("UPDATE sim_jobs SET finished=?", (clock()-8*service.DAY,))
+    s.cleanup()
+    assert c.get("/simulation").json()["assessments"]==[]
+    assert c.get("/simulation").json()["jobs"]=={}
+    with s.store.transaction() as db:
+        db.execute("UPDATE accounts SET expires=0")
+    s.cleanup()
+    assert a not in s.provider.mailboxes
+    assert c.get("/simulation").status_code==401
+
+
+def test_retry_exhaustion_and_gap_persistence(sim):
+    c,s,a,clock=sim
+    connect(c)
+    s.provider.inject(a)
+    s.provider.fault(a,"history",HistoryExpired)
+    s.synchronize(a)
+    s.provider.fault(a,"history",TemporaryFailure)
+    s.synchronize(a)
+    assert c.get("/simulation").json()["coverage"]=="gap"
+    for i in range(service.MAX_ATTEMPTS):
+        s.provider.fault(a,"fetch",TemporaryFailure)
+        assert s.work(a)
+        clock.advance(2**(i+1))
+    assert c.get("/simulation").json()["jobs"]=={"failed":1}
+    assert not s.work(a)
+
+
+def test_mailbox_limit_and_revocation_cleanup(sim):
+    c,s,a,clock=sim
+    connect(c)
+    for _ in range(1000):
+        s.provider.inject(a)
+    assert c.post("/simulation/inject",json={"fixture":0}).status_code==429
+    assert c.put("/consent",json={"granted":False}).status_code==200
+    assert a not in s.provider.mailboxes

@@ -12,6 +12,7 @@ from app.limits import RequestLimits
 from app.detection.engine import assess
 from app.ingestion.service import Ingestion
 from app.providers.simulated import SimulatedProvider
+from app.providers.base import TemporaryFailure
 
 
 class Message(BaseModel):
@@ -149,7 +150,10 @@ def create_app(path=None, rate=60, clock=time.time):
             user = authenticate(db, authorization)
             if not app.state.ingestion.active(db, user["id"]):
                 raise HTTPException(409, "Simulated connection is not active")
-            app.state.ingestion.provider.inject(user["id"], body.fixture)
+            try:
+                app.state.ingestion.provider.inject(user["id"], body.fixture)
+            except TemporaryFailure:
+                raise HTTPException(429, "Synthetic mailbox limit reached")
             return {"injected": True}
 
     @app.post("/simulation/tick")

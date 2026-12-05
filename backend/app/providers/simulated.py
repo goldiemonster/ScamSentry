@@ -21,6 +21,8 @@ class SimulatedProvider:
 
     def inject(self, account, fixture=0, inbox=True):
         with self.lock:
+            if len(self.mailboxes[account]) >= 1000:
+                raise TemporaryFailure()
             self.counters[account] += 1
             n = self.counters[account]
             self.mailboxes[account][n] = (Reference(n, self.clock(), inbox), FIXTURES[fixture])
@@ -69,3 +71,9 @@ class SimulatedProvider:
             for key in list(self.faults):
                 if key[0] == account:
                     del self.faults[key]
+
+    def prune(self, active_accounts):
+        with self.lock:
+            for account in set(self.mailboxes) | set(self.counters) | {key[0] for key in self.faults}:
+                if account not in active_accounts:
+                    self.clear(account)
