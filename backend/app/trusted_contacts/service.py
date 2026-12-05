@@ -112,6 +112,8 @@ class TrustedContacts:
         if count >= 3:
             raise HTTPException(409, "Trusted contact limit reached")
         identifier = link["id"] if link else secrets.token_hex(16)
+        if link:
+            self.clear_relationship_challenges(db, identifier)
         token, phrase = secrets.token_urlsafe(32), secrets.token_hex(8)
         db.execute("""INSERT INTO contact_relationships
             (id,owner,recipient,state,generation,owner_security,recipient_security,token_hash,phrase_hash,invite_expires)
@@ -162,12 +164,16 @@ class TrustedContacts:
         self.audit(db, row["owner"], "revoke" if role == "owner" else "opt_out")
         return {"state": "ended"}
 
+    @staticmethod
+    def clear_relationship_challenges(db, identifier):
+        db.execute("DELETE FROM contact_challenges WHERE target=? OR substr(target,1,33)=?",
+                   (identifier, identifier + ":"))
+
     def end_links(self, db, links):
         self.cancel(db, links)
         db.executemany("DELETE FROM contact_previews WHERE relationship=?", links)
         for (identifier,) in links:
-            db.execute("DELETE FROM contact_challenges WHERE target=? OR substr(target,1,33)=?",
-                       (identifier, identifier + ":"))
+            self.clear_relationship_challenges(db, identifier)
         db.executemany("""UPDATE contact_relationships SET state='ended', generation=generation+1,
             token_hash=NULL,phrase_hash=NULL,invite_expires=NULL,automatic_after=NULL WHERE id=?""", links)
 

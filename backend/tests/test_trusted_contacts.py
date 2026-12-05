@@ -197,6 +197,38 @@ def test_invitation_credential_and_permission_gates(tmp_path):
     print('PHASE4B_ENROLLMENT: substitution=1000, phrase mismatch=1000, bearer-only=1000, permission expansion=1000, invitation replay=1000, challenge replay=1000; violations=0')
 
 
+@pytest.mark.parametrize('previous_invitation', ['expired', 'revoked'])
+def test_replacing_invitation_requires_fresh_enrollment_authorization(tmp_path, previous_invitation):
+    clock = Clock()
+    app, (owner, recipient, _) = setup_contacts(tmp_path, clock)
+    invite = post(owner, '/invitations', recipient=recipient.account,
+                  challenge=step(owner, 'invite', recipient.account)).json()
+    link = invite['id']
+    path = f'/relationships/{link}'
+    assert post(recipient, '/redeem', token=invite['token'], phrase=invite['phrase']).is_success
+
+    if previous_invitation == 'revoked':
+        assert post(owner, path + '/revoke').is_success
+    else:
+        clock.now += 899
+    step(recipient, 'accept', link)
+    if previous_invitation == 'expired':
+        clock.now += 1
+
+    replacement = post(owner, '/invitations', recipient=recipient.account,
+                       challenge=step(owner, 'invite', recipient.account))
+    assert replacement.status_code == 200
+    assert replacement.json()['id'] == link
+    with app.state.store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM contact_challenges WHERE account=? AND target=?',
+                              (recipient.account, link)).fetchone()
+
+    invitation = replacement.json()
+    assert post(recipient, '/redeem', token=invitation['token'], phrase=invitation['phrase']).is_success
+    assert post(recipient, path + '/accept', challenge=step(recipient, 'accept', link)).is_success
+    assert post(owner, path + '/confirm', challenge=step(owner, 'confirm', link)).is_success
+
+
 def test_automatic_admission_cooling_quiet_hours_group_cap_and_no_backfill(tmp_path):
     from datetime import datetime, timezone
     from app.trusted_contacts.service import DAY
