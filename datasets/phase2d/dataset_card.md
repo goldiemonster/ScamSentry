@@ -1,0 +1,2 @@
+# Phase 2D
+30 scam families (750 rows), 30 legitimate families (3,000 rows), six ambiguous families (150 rows). Paired contrast scenarios use shared vocabulary with different intent. Deterministic slot variations are correlated. Authored by the same assistant as the detector, not blind or independent; similar conceptual families across datasets are intentional. Frozen before implementation; no tuning on observed 2D metrics. No genuine messages or active URLs. Earlier datasets unchanged.
