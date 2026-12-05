@@ -54,7 +54,7 @@ class Store:
         self.check_directory()
         info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Database must be a regular file")
+            raise PermissionError("Database must be a regular file")
         if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise PermissionError("Database must be private and owned by the operator")
 

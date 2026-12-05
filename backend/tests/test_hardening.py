@@ -86,3 +86,15 @@ def test_permission_failure_is_generic(secured):
     assert response.status_code == 503
     assert response.json() == {"detail": "Service unavailable"}
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_symlink_failure_is_generic(secured):
+    path = secured.app.state.store.path
+    target = path.with_name("moved.sqlite3")
+    path.rename(target)
+    path.symlink_to(target)
+    response = secured.get("/consent")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Service unavailable"}
+    assert response.headers["cache-control"] == "no-store"
