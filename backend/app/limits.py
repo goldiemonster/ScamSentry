@@ -24,6 +24,10 @@ class RequestLimits:
             await JSONResponse({"detail": detail}, status_code=status,
                                headers=headers)(scope, receive, send)
 
+        # Reject ambiguous credentials before parsing any body.
+        if sum(k.lower() == b"authorization" for k, _ in scope.get("headers", [])) > 1:
+            return await reply(400, "Invalid request")
+
         # No awaits between checking and updating counters on the single event loop.
         key = (scope.get("client") or ("unknown",))[0]
         now = time.monotonic()
