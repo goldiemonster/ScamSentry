@@ -54,6 +54,11 @@ class SimControl(BaseModel):
     action: Literal["pause", "resume", "disconnect"]
 
 
+class PermissionWithdrawal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    permission: Literal["scanning", "processing", "retain"]
+
+
 class SimFixture(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     fixture: int = Field(ge=0, le=2)
@@ -85,7 +90,7 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
             if scheduler:
                 scheduler.stop()
 
-    app = FastAPI(title="ScamSentry", version="0.4.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app = FastAPI(title="ScamSentry", version="0.4.1", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = Store(path or os.environ.get("SCAMSENTRY_DB", ".local/scamsentry.sqlite3"))
     app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
     app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
@@ -112,9 +117,18 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
     def health():
         return {"status": "ok"}
 
+    @app.get("/ready")
+    def ready():
+        with app.state.store.transaction(read_only=True) as db:
+            db.execute("SELECT 1").fetchone()
+        ing=app.state.ingestion
+        if app.state.scheduler and (ing.last_cycle is None or clock()-ing.last_cycle>60 or not app.state.scheduler.thread.is_alive()):
+            return JSONResponse({"status":"degraded"},status_code=503)
+        return {"status":"ready","scheduler":"running" if app.state.scheduler else "disabled"}
+
     @app.get("/consent")
     def get_consent(authorization: str = Depends(credentials)):
-        with app.state.store.transaction() as db:
+        with app.state.store.transaction(read_only=True) as db:
             return {"granted": has_consent(authenticate(db, authorization))}
 
     @app.put("/consent")
@@ -144,9 +158,16 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
 
     @app.get("/simulation")
     def dashboard(authorization: str = Depends(credentials)):
-        with app.state.store.transaction() as db:
+        with app.state.store.transaction(read_only=True) as db:
             user = authenticate(db, authorization)
             return app.state.ingestion.dashboard(db, user["id"])
+
+    @app.post("/simulation/permissions/withdraw")
+    def withdraw(body: PermissionWithdrawal, authorization: str = Depends(credentials)):
+        with app.state.store.transaction() as db:
+            user=authenticate(db,authorization)
+            app.state.ingestion.withdraw(db,user,body.permission)
+            return app.state.ingestion.dashboard(db,user["id"])
 
     @app.post("/simulation/authorize")
     def begin(body: ScanConsent, authorization: str = Depends(credentials)):
@@ -156,7 +177,7 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
 
     @app.post("/simulation/callback")
     def callback(body: SimCallback, authorization: str = Depends(credentials)):
-        with app.state.store.transaction() as db:
+        with app.state.store.transaction(read_only=True) as db:
             account = authenticate(db, authorization)["id"]
         if not app.state.ingestion.callback(account, body.state, body.approved, body.scope):
             raise HTTPException(400, "Simulated authorization rejected")
@@ -199,14 +220,14 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
 
     @app.post("/simulation/tick")
     def tick(authorization: str = Depends(credentials)):
-        with app.state.store.transaction() as db:
+        with app.state.store.transaction(read_only=True) as db:
             account = authenticate(db, authorization)["id"]
         app.state.ingestion.synchronize(account)
         for _ in range(20):
             if not app.state.ingestion.work(account):
                 break
         app.state.ingestion.cleanup()
-        with app.state.store.transaction() as db:
+        with app.state.store.transaction(read_only=True) as db:
             authenticate(db, authorization)
             return app.state.ingestion.dashboard(db, account)
 
