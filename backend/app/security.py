@@ -23,7 +23,7 @@ class Store:
         fd = os.open(self.path, flags, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Database must be a regular file")
+                raise PermissionError("Database must be a regular file")
             if os.name == "posix" and os.fstat(fd).st_mode & 0o077:
                 raise PermissionError("Database permissions must exclude group and other users")
         finally:

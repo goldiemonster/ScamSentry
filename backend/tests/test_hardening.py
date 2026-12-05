@@ -33,7 +33,7 @@ def test_insecure_directory_and_replaced_database(tmp_path):
     target = directory / "other.sqlite3"
     store.path.rename(target)
     store.path.symlink_to(target)
-    with pytest.raises(ValueError):
+    with pytest.raises(PermissionError):
         store.provision()
 
 
@@ -69,3 +69,20 @@ def test_unauthenticated_valid_body_cannot_change_consent(tmp_path):
     with TestClient(app) as client:
         assert client.put("/consent", json={"granted": True}).status_code == 401
         assert client.delete("/account").status_code == 401
+
+
+def test_ambiguous_credentials_count_toward_rate_limit(tmp_path):
+    app = main.create_app(tmp_path / "rate.sqlite3", rate=1)
+    with TestClient(app) as client:
+        headers = [("Authorization", "Bearer invalid"), ("Authorization", "Bearer invalid")]
+        assert client.get("/consent", headers=headers).status_code == 400
+        assert client.get("/consent", headers=headers).status_code == 429
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_permission_failure_is_generic(secured):
+    secured.app.state.store.path.chmod(0o644)
+    response = secured.get("/consent")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Service unavailable"}
+    assert response.headers["cache-control"] == "no-store"

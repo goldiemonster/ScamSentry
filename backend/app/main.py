@@ -60,6 +60,7 @@ def create_app(path=None, rate=60):
     async def invalid_request(request, exc):
         return JSONResponse({"detail": "Invalid request"}, status_code=422)
 
+    @app.exception_handler(OSError)
     @app.exception_handler(sqlite3.Error)
     async def database_unavailable(request, exc):
         return JSONResponse({"detail": "Service unavailable"}, status_code=503)
