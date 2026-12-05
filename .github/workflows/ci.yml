@@ -46,7 +46,18 @@ jobs:
         run: .venv/bin/python -m pytest -q -s tests/test_simulation.py::test_batch_coverage_and_latency tests/test_simulation.py::test_restart_recovers_pending_and_leased_jobs
       - name: Evaluate frozen synthetic benchmark
         run: PYTHONPATH=. .venv/bin/python ../evaluation/benchmark.py
+      - name: Evaluate supplementary synthetic corpus
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/supplementary.py
+      - name: Evaluate fresh Phase 2C scenario corpus
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2c.py
+      - name: Trace known high-risk false alerts
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/diagnose_2c.py
+      - name: Trace remaining challenge errors
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/diagnose_2d.py
+      - name: Enforce cross-benchmark severity gates (all six partitions)
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2e.py
       - name: Audit dependencies
+        if: always()
         run: |
           uvx pip-audit --disable-pip --require-hashes -r requirements.lock
           uvx pip-audit --disable-pip --require-hashes -r requirements-dev.lock
