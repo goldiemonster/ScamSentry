@@ -254,3 +254,55 @@ def test_90_day_retention(sim):
     with s.store.transaction(read_only=True) as db:
         for table in ("alert_events","alert_outbox","alert_receipts"):
             assert db.execute("SELECT count(*) FROM "+table).fetchone()[0]==0
+
+
+def test_hundred_recoverable_faults_and_thousand_replays(sim):
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    inject(s,a,100)
+    for _ in range(100):
+        claim=s.alerts.claim(a)
+        assert claim and s.alerts.finish(a,claim,False)
+    clock.advance(3)
+    claims=[]
+    for _ in range(100):
+        claim=s.alerts.claim(a)
+        assert claim and s.alerts.finish(a,claim,True)
+        claims.append(claim)
+    for i in range(1000):
+        assert not s.alerts.finish(a,claims[i%100],True)
+    with s.store.transaction(read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM alert_receipts").fetchone()[0]==100
+    assert c.get("/alerts/summary").json()["prompts"]==1
+    print("PHASE4A_FAULT recoverable=100 recovered=100 replay_attempts=1000 duplicate=0")
+
+def test_hundred_revocation_fences(sim):
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    for _ in range(100):
+        inject(s,a)
+        claim=s.alerts.claim(a)
+        assert claim
+        with s.store.transaction() as db:
+            s.alerts.set_permission(db,a,False)
+        assert not s.alerts.finish(a,claim,True)
+        with s.store.transaction() as db:
+            s.alerts.set_permission(db,a,True)
+    with s.store.transaction(read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM alert_receipts").fetchone()[0]==0
+        assert db.execute("SELECT count(*) FROM alert_events").fetchone()[0]==0
+    print("PHASE4A_REVOCATION cases=100 unauthorized=0")
+
+def test_acknowledge_cancels_pending_prompt(sim):
+    c,s,a,clock=sim
+    connect(c)
+    grant(c)
+    inject(s,a)
+    identifier=c.get("/alerts").json()[0]["id"]
+    claim=s.alerts.claim(a)
+    assert claim
+    assert c.post("/alerts/"+identifier+"/acknowledge").status_code==200
+    assert not s.alerts.finish(a,claim,True)
+    assert c.get("/alerts/"+identifier).json()["delivery_status"]=="cancelled"

@@ -45,7 +45,7 @@ jobs:
       - name: Run backend tests with coverage
         run: .venv/bin/python -m pytest -q --cov=app --cov-branch --cov-report=term-missing --cov-fail-under=85
       - name: Measure simulated alert workloads
-        run: .venv/bin/python -m pytest -q -s tests/test_alert_load.py
+        run: .venv/bin/python -m pytest -q -s tests/test_alert_load.py tests/test_alerts.py::test_hundred_recoverable_faults_and_thousand_replays tests/test_alerts.py::test_hundred_revocation_fences
       - name: Measure simulated ingestion batch
         run: .venv/bin/python -m pytest -q -s tests/test_simulation.py::test_batch_coverage_and_latency tests/test_simulation.py::test_restart_recovers_pending_and_leased_jobs
       - name: Evaluate frozen synthetic benchmark

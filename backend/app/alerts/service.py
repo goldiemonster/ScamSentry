@@ -121,9 +121,16 @@ class Alerts:
         db.execute("""INSERT INTO alert_preferences VALUES(?,?)
             ON CONFLICT(account) DO UPDATE SET value=excluded.value""",(account,json.dumps(value)))
         now=self.clock()
+        scheduled=0
         for row in db.execute("""SELECT e.id,e.priority,o.due FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
-            WHERE e.account=? AND o.status IN ('pending','leased','manual')""",(account,)).fetchall():
+            WHERE e.account=? AND o.status IN ('pending','leased','manual') ORDER BY e.priority,e.created,e.id""",(account,)).fetchall():
             target=due(now,row["priority"],value)
+            if target is not None:
+                if scheduled>=QUEUE_LIMIT:
+                    db.execute("UPDATE alert_outbox SET status='failed',finished=?,lease=NULL,lease_until=NULL WHERE alert_id=?",(now,row["id"]))
+                    self.count_failure(db,account,"overflow")
+                    continue
+                scheduled+=1
             db.execute("UPDATE alert_outbox SET due=?,batch_slot=?,status=?,lease=NULL,lease_until=NULL WHERE alert_id=?",
                        (target,target,"manual" if target is None else "pending",row["id"]))
         return value
@@ -205,7 +212,7 @@ class Alerts:
                 return False
             if success:
                 # Group medium prompts by scheduled UTC slot, not by message content.
-                batch=identifier if r["priority"]=="P0" else "digest:"+str(int(r["batch_slot"]//60))
+                batch=("high:"+r["category"]+":"+str(int(r["created"]//1800))) if r["priority"]=="P0" else "digest:"+str(int(r["batch_slot"]//60))
                 db.execute("INSERT OR IGNORE INTO alert_receipts VALUES(?,?,?)",(identifier,now,batch))
                 db.execute("UPDATE alert_outbox SET status='delivered',finished=?,lease=NULL,lease_until=NULL WHERE alert_id=?",(now,identifier))
                 db.execute("INSERT OR IGNORE INTO alert_health(account) VALUES(?)",(account,))
@@ -242,7 +249,7 @@ class Alerts:
     def details(self,db,account,identifier):
         if not self.allowed(db,account,active=False):
             raise HTTPException(404,"Alert not found")
-        r=db.execute("""SELECT e.*,o.status, r.delivered FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
+        r=db.execute("""SELECT e.*,o.status,o.batch_slot,r.delivered,r.batch FROM alert_events e JOIN alert_outbox o ON o.alert_id=e.id
             LEFT JOIN alert_receipts r ON r.alert_id=e.id WHERE e.account=? AND e.id=? AND e.visible IS NOT NULL
             AND e.created>?""",(account,identifier,self.clock()-30*DAY)).fetchone()
         if not r:
@@ -251,7 +258,8 @@ class Alerts:
         return dict(id=r["id"],priority=r["priority"],category=r["category"],title=title,guidance=guide,
                     disclaimer=DISCLAIMER,recovery=RECOVERY,created=r["created"],acknowledged=r["acknowledged"],
                     feedback=r["feedback"],delivery_status=r["status"],delivered=r["delivered"],reminder_count=r["reminder_count"],
-                    engine_version=r["engine_version"],policy_version=r["policy_version"])
+                    engine_version=r["engine_version"],policy_version=r["policy_version"],
+                    batch=r["batch"],scheduled=r["batch_slot"])
 
     def inbox(self,db,account,limit=50,offset=0):
         if not self.allowed(db,account,active=False):
@@ -264,15 +272,16 @@ class Alerts:
         permission=self.permission(db,account)
         effective=bool(self.allowed(db,account,active=False))
         if not effective:
-            return dict(permission=permission,effective=False,unread=0,failures=0,overflow=0,expired=0,pending=0,prompts=0)
+            return dict(permission=permission,effective=False,unread=0,total=0,failures=0,overflow=0,expired=0,pending=0,prompts=0)
         health=db.execute("SELECT * FROM alert_health WHERE account=?",(account,)).fetchone()
+        total=db.execute("SELECT count(*) FROM alert_events WHERE account=? AND created>?",(account,self.clock()-30*DAY)).fetchone()[0]
         unread=db.execute("SELECT count(*) FROM alert_events WHERE account=? AND acknowledged IS NULL AND created>?",
                           (account,self.clock()-30*DAY)).fetchone()[0]
         pending=db.execute("""SELECT count(*) FROM alert_outbox o JOIN alert_events e ON e.id=o.alert_id
             WHERE e.account=? AND o.status IN ('pending','leased')""",(account,)).fetchone()[0]
         prompts=db.execute("""SELECT count(DISTINCT r.batch) FROM alert_receipts r JOIN alert_events e ON e.id=r.alert_id
             WHERE e.account=?""",(account,)).fetchone()[0]
-        return dict(permission=permission,effective=True,unread=unread,pending=pending,prompts=prompts,
+        return dict(permission=permission,effective=True,unread=unread,total=total,pending=pending,prompts=prompts,
                     failures=health["failures"] if health else 0,overflow=health["overflow"] if health else 0,
                     expired=health["expired"] if health else 0)
 
@@ -281,6 +290,7 @@ class Alerts:
         db.execute("UPDATE alert_events SET acknowledged=COALESCE(acknowledged,?) WHERE id=? AND account=?",
                    (self.clock(),identifier,account))
         db.execute("DELETE FROM alert_reminders WHERE alert_id=?",(identifier,))
+        db.execute("UPDATE alert_outbox SET status='cancelled',finished=?,lease=NULL,lease_until=NULL WHERE alert_id=? AND status IN ('pending','leased')",(self.clock(),identifier))
         return self.details(db,account,identifier)
 
     def feedback(self,db,account,identifier,value):
@@ -309,8 +319,8 @@ class Alerts:
             p=self.preferences(db,account)
             for r in db.execute("""SELECT e.id FROM alert_reminders r JOIN alert_events e ON e.id=r.alert_id
                 WHERE e.account=? AND e.connection_generation=? AND e.consent_generation=?
-                AND e.acknowledged IS NULL AND r.delivered IS NULL AND r.due<=? LIMIT 20""",
-                                (account,auth["connection_generation"],auth["consent_generation"],now)).fetchall():
+                AND e.acknowledged IS NULL AND e.created>? AND r.delivered IS NULL AND r.due<=? LIMIT 20""",
+                                (account,auth["connection_generation"],auth["consent_generation"],now-30*DAY,now)).fetchall():
                 target=quiet_until(now,p)
                 if target>now:
                     db.execute("UPDATE alert_reminders SET due=? WHERE alert_id=?",(target,r[0]))

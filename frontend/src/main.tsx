@@ -28,16 +28,17 @@ function App() {
     if (!response.ok) throw new Error(response.status === 401 ? 'Invalid or expired local token.' : response.status === 403 ? 'Consent required.' : 'Request failed. Try again later.')
     return response.json()
   }
-  async function refresh() {
+  async function refresh(offset=0) {
     const general = await request('/consent', 'GET')
     const current = await request('/simulation', 'GET')
     const summary=await request('/alerts/summary','GET')
-    const items=await request('/alerts?limit=100','GET')
+    const items=await request('/alerts?limit=10&offset='+offset,'GET')
     const preferences=await request('/alerts/preferences','GET')
-    setConsent(general.granted); setCoverage(current);setAlertData({summary,items,preferences})
+    setConsent(general.granted); setCoverage(current);setAlertData({summary,items,preferences,offset})
   }
   async function action(kind: 'grant' | 'revoke' | 'delete' | 'check') {
     setLoading(true); setError(''); setResult(null)
+    if(kind==='revoke'||kind==='delete')setAlertData(null)
     try {
       if (kind === 'check') setResult(await request('/analyze', 'POST', { text: message }))
       else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setConsent(null); setMessage(''); setCoverage(null);setAlertData(null); setScan(false); setProcess(false); setRetain(false) }
@@ -64,6 +65,11 @@ function App() {
     setLoading(true);setError('');setAlertData(null)
     try{await request(path,method,body);await refresh()}
     catch{setAlertData(null);setCoverage(null);setConsent(null);setError('Alert action not confirmed. Refresh server status.')}
+    finally{setLoading(false)}
+  }
+  async function alertPage(offset:number){
+    setLoading(true);setError('');setAlertData(null)
+    try{await refresh(offset)}catch{setCoverage(null);setConsent(null);setError('Alert page not confirmed. Refresh server status.')}
     finally{setLoading(false)}
   }
   const connected = coverage?.status === 'active' || coverage?.status === 'paused'
@@ -107,7 +113,7 @@ function App() {
         {coverage.assessments.length ? <ul>{coverage.assessments.map((a,i) => <li key={i}>{a.risk_level}: {a.evidence_ids.join(', ') || 'No evidence IDs'}; detector {a.engine_version || 'unknown'}; {a.assessment_status || 'unknown'}</li>)}</ul> : <p>No retained assessments.</p>}
       </>}
     </section>
-    <AlertsPanel key={token} data={alertData} loading={loading} enabled={coverage?.status==='active'&&coverage.permissions.retain&&consent===true} act={alertAction}/>
+    <AlertsPanel key={token} data={alertData} loading={loading} enabled={coverage?.status==='active'&&coverage.permissions.retain&&consent===true} act={alertAction} changePage={alertPage}/>
     {error && <p role="alert">{error}</p>}
     {result && <section aria-live="polite" aria-labelledby="result-heading"><h2 id="result-heading">{result.risk_level === 'unable' ? 'Unable to assess' : 'Risk: ' + result.risk_level.toUpperCase()}</h2><p>{result.recommendation}</p><h3>Warning signs</h3>{result.findings.length ? <ul>{result.findings.map(f => <li key={f.reason}>{f.reason}</li>)}</ul> : <p>No strong warning signs found.</p>}<p>{result.disclaimer}</p></section>}</main>
 }

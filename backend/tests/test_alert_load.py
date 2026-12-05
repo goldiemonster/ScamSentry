@@ -41,7 +41,10 @@ def test_alert_workload(tmp_path,accounts,messages):
         rows=[r[0] for r in db.execute("SELECT r.delivered-e.created FROM alert_receipts r JOIN alert_events e ON e.id=r.alert_id ORDER BY 1")]
         assert db.execute("SELECT count(DISTINCT account) FROM alert_events").fetchone()[0]==accounts
         assert db.execute("SELECT count(*) FROM alert_events").fetchone()[0]==len(rows)
+        arrival=[r[0] for r in db.execute("SELECT r.delivered-j.received FROM alert_receipts r JOIN alert_events e ON e.id=r.alert_id JOIN sim_jobs j ON j.account=e.account AND j.generation=e.connection_generation AND j.seq=e.seq ORDER BY 1")]
+        assert len(arrival)==len(rows)
     assert len(rows)==accounts*messages
     p95=rows[math.ceil(.95*len(rows))-1]
-    print(f"PHASE4A_LOAD accounts={accounts} eligible={accounts*messages} delivered={len(rows)} duplicate=0 p95_seconds={p95:.4f} wall_seconds={elapsed:.4f}")
+    arrival_p95=arrival[math.ceil(.95*len(arrival))-1]
+    print(f"PHASE4A_LOAD accounts={accounts} eligible={accounts*messages} delivered={len(rows)} duplicate=0 p95_seconds={p95:.4f} wall_seconds={elapsed:.4f} arrival_p95_seconds={arrival_p95:.4f}")
     assert p95<=60
