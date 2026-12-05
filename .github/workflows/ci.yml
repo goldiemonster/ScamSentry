@@ -50,6 +50,8 @@ jobs:
         run: PYTHONPATH=. .venv/bin/python ../evaluation/supplementary.py
       - name: Evaluate fresh Phase 2C scenario corpus
         run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2c.py
+      - name: Trace known high-risk false alerts
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/diagnose_2c.py
       - name: Audit dependencies
         run: |
           uvx pip-audit --disable-pip --require-hashes -r requirements.lock
