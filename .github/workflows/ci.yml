@@ -48,6 +48,8 @@ jobs:
         run: PYTHONPATH=. .venv/bin/python ../evaluation/benchmark.py
       - name: Evaluate supplementary synthetic corpus
         run: PYTHONPATH=. .venv/bin/python ../evaluation/supplementary.py
+      - name: Evaluate fresh Phase 2C scenario corpus
+        run: PYTHONPATH=. .venv/bin/python ../evaluation/phase2c.py
       - name: Audit dependencies
         run: |
           uvx pip-audit --disable-pip --require-hashes -r requirements.lock
