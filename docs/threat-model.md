@@ -1,4 +1,6 @@
-# Phase 1 local security boundary
+# Historical Phase 1 security boundary
+
+The original Phase 1 description below is historical. For current durable queue, simulated notification and permission controls, see [Phase 3A.5](phase3a5-hardening.md) and [architecture](architecture.md).
 
 Synthetic-only single-process prototype. Operator provisions a random 256-bit bearer token locally; token expires after 24 hours. Only SHA-256 token digests, random account IDs, expiry, current consent and versioned consent-transition timestamps are stored in SQLite. No raw messages, assessments, external delivery or queues are persisted. Account deletion removes the active row; physical erasure from filesystem/backups is not guaranteed. Consent transitions are recorded transactionally, duplicate grants are idempotent, and policy version changes invalidate prior consent. Account deletion and expired-account cleanup cascade to consent events. Expired rows are removed on the next local provisioning or explicit purge command; no background scheduler is installed.
 

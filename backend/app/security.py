@@ -59,14 +59,16 @@ class Store:
             raise PermissionError("Database must be private and owned by the operator")
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, read_only=False):
         self.check_file()
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA secure_delete=ON")
-            db.execute("BEGIN IMMEDIATE")
+            if read_only:
+                db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:

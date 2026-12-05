@@ -1,0 +1,67 @@
+// Real local backend + browser, fixed synthetic fixtures only.
+const {createRequire}=require('node:module')
+const assert=require('node:assert/strict')
+const {spawn,execFileSync}=require('node:child_process')
+const {mkdtempSync,rmSync}=require('node:fs')
+const os=require('node:os')
+const path=require('node:path')
+const req=createRequire(path.join(process.env.BROWSER_TOOLS,'package.json'))
+const {chromium}=req('playwright')
+const axe=req.resolve('axe-core/axe.min.js')
+const root=path.resolve(__dirname,'../..')
+const temp=mkdtempSync(path.join(os.tmpdir(),'scamsentry-browser-'))
+const env={...process.env,SCAMSENTRY_DB:path.join(temp,'local.sqlite3')}
+const py=path.join(root,'backend','.venv','bin','python')
+const children=[]
+const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+async function wait(url){
+  for(let i=0;i<100;i++){try{if((await fetch(url)).ok)return}catch{} await sleep(200)}
+  throw Error('Local test service unavailable')
+}
+async function run(){
+  let browser
+  try{
+    const token=execFileSync(py,['-m','app.security'],{cwd:path.join(root,'backend'),env,encoding:'utf8'}).trim()
+    children.push(spawn(py,['-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8000','--no-access-log','--no-proxy-headers'],{cwd:path.join(root,'backend'),env,stdio:'ignore'}))
+    children.push(spawn('node',['node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5173','--strictPort'],{cwd:path.join(root,'frontend'),stdio:'ignore'}))
+    await wait('http://127.0.0.1:8000/ready'); await wait('http://127.0.0.1:5173')
+    browser=await chromium.launch({headless:true})
+    const page=await browser.newPage({viewport:{width:390,height:844}})
+    await page.route('**/*',route=>{const u=new URL(route.request().url()); return ['127.0.0.1','localhost'].includes(u.hostname)?route.continue():route.abort()})
+    await page.goto('http://127.0.0.1:5173')
+    await page.keyboard.press('Tab')
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'token')
+    await page.getByLabel('Local access token').fill(token)
+    await page.getByRole('button',{name:'Grant analysis consent'}).click()
+    await page.getByText('Analysis consent granted',{exact:true}).waitFor()
+    await page.getByLabel('Allow synthetic Inbox scanning').check()
+    await page.getByLabel('Allow synthetic server processing').check()
+    await page.getByLabel('Retain minimal synthetic assessments').check()
+    await page.getByRole('button',{name:'Authorize simulated mailbox'}).click()
+    await page.getByRole('button',{name:'Withdraw assessment retention'}).waitFor()
+    await page.getByRole('button',{name:'Add synthetic fixture'}).click()
+    await page.getByRole('button',{name:'Process simulated Inbox'}).click()
+    await page.getByText(/detector rules-v2e-directed/).waitFor()
+    await page.addScriptTag({path:axe})
+    const a=await page.evaluate(async()=>{const r=await axe.run({runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa']}});return r.violations.filter(v=>['serious','critical'].includes(v.impact)).map(v=>v.id)})
+    assert.deepEqual(a,[])
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
+    await page.getByRole('button',{name:'Withdraw assessment retention'}).click()
+    await page.getByText('No retained assessments.',{exact:true}).waitFor()
+    assert.equal(await page.getByRole('button',{name:'Withdraw assessment retention'}).isDisabled(),true)
+    await page.getByRole('button',{name:'Withdraw inbox scanning'}).click()
+    await page.getByText(/Connection: revoked/).waitFor()
+    assert.equal(await page.getByRole('button',{name:'Add synthetic fixture'}).isDisabled(),true)
+    await page.route('**/api/simulation',route=>route.fulfill({status:503,body:'{}'}))
+    await page.getByRole('button',{name:'Refresh server status'}).click()
+    await page.getByText('Mailbox permissions and coverage not confirmed. Refresh server status.',{exact:true}).waitFor()
+    assert.equal(await page.getByText('Current server permissions',{exact:true}).count(),0)
+    console.log('PHASE3A5_BROWSER consent lifecycle, failure state, keyboard, mobile layout; serious/critical axe violations=0')
+  } finally {
+    if(browser)await browser.close()
+    for(const child of children)child.kill('SIGTERM')
+    await Promise.all(children.map(c=>new Promise(r=>{if(c.exitCode!==null||c.signalCode!==null)r();else c.once('exit',r)})))
+    rmSync(temp,{recursive:true,force:true})
+  }
+}
+run().catch(e=>{console.error(e.message);process.exitCode=1})

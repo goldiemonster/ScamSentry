@@ -96,7 +96,7 @@ def test_generic_database_failure(secured, monkeypatch):
     from contextlib import contextmanager
 
     @contextmanager
-    def broken():
+    def broken(**kwargs):
         raise sqlite3.OperationalError("SYNTHETIC_INTERNAL_MARKER")
         yield
 
