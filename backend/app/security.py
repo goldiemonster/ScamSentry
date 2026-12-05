@@ -16,13 +16,14 @@ CONSENT_VERSION = "synthetic-analysis-v1"
 
 class Store:
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = Path(path).absolute()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        self.check_directory()
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self.path, flags, 0o600)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError("Database must be a regular file")
+                raise PermissionError("Database must be a regular file")
             if os.name == "posix" and os.fstat(fd).st_mode & 0o077:
                 raise PermissionError("Database permissions must exclude group and other users")
         finally:
@@ -43,8 +44,23 @@ class Store:
                 policy_version TEXT NOT NULL, recorded_at INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS consent_events_account ON consent_events(account_id)")
 
+    def check_directory(self):
+        if os.name == "posix":
+            info = self.path.parent.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError("Database directory must be owned by the operator and not writable by others")
+
+    def check_file(self):
+        self.check_directory()
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError("Database must be a regular file")
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise PermissionError("Database must be private and owned by the operator")
+
     @contextmanager
     def transaction(self):
+        self.check_file()
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
         try:

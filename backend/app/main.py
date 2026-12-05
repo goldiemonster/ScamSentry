@@ -1,12 +1,12 @@
 import os
 import re
 import sqlite3
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict, field_validator
-from app.security import Store, authenticate, has_consent, record_consent
+from app.security import Store, authenticate, has_consent, record_consent, unauthorized
 from app.limits import RequestLimits
 
 
@@ -60,35 +60,42 @@ def create_app(path=None, rate=60):
     async def invalid_request(request, exc):
         return JSONResponse({"detail": "Invalid request"}, status_code=422)
 
+    @app.exception_handler(OSError)
     @app.exception_handler(sqlite3.Error)
     async def database_unavailable(request, exc):
         return JSONResponse({"detail": "Service unavailable"}, status_code=503)
+
+    def credentials(request: Request):
+        values = request.headers.getlist("authorization")
+        if len(values) != 1:
+            raise unauthorized()
+        return values[0]
 
     @app.get("/health")
     def health():
         return {"status": "ok"}
 
     @app.get("/consent")
-    def get_consent(authorization: str | None = Header(default=None)):
+    def get_consent(authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             return {"granted": has_consent(authenticate(db, authorization))}
 
     @app.put("/consent")
-    def set_consent(consent: Consent, authorization: str | None = Header(default=None)):
+    def set_consent(consent: Consent, authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
             record_consent(db, user, consent.granted)
             return {"granted": consent.granted}
 
     @app.delete("/account")
-    def delete_account(authorization: str | None = Header(default=None)):
+    def delete_account(authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
             db.execute("DELETE FROM accounts WHERE id=?", (user["id"],))
             return {"deleted": True}
 
     @app.post("/analyze")
-    def analyze(message: Message, authorization: str | None = Header(default=None)):
+    def analyze(message: Message, authorization: str = Depends(credentials)):
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
             if not has_consent(user):
