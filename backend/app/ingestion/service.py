@@ -92,6 +92,8 @@ class Ingestion:
             fields={r["name"] for r in db.execute("PRAGMA table_info(sim_pending)")}
             if "policy" not in fields:
                 db.execute("ALTER TABLE sim_pending ADD COLUMN policy TEXT")
+            if "claimed" not in fields:
+                db.execute("ALTER TABLE sim_pending ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
             db.execute("DELETE FROM sim_pending WHERE policy IS NULL OR policy<>?",(POLICY,))
 
     def permissions(self, db, account):
@@ -142,31 +144,57 @@ class Ingestion:
         return {"state":state, "scope":SCOPE, "simulation":True}
 
     def callback(self, account, state, approved, scope):
-        # Consume a matched state even on denial; commit before returning any error.
+        state_hash = digest(state)
         with self.store.transaction() as db:
             pending = db.execute("SELECT * FROM sim_pending WHERE account=?", (account,)).fetchone()
-            if not pending or not secrets.compare_digest(pending["state_hash"], digest(state)):
+            if not pending or pending["claimed"] or not secrets.compare_digest(pending["state_hash"], state_hash):
+                return False
+            if not approved or scope != SCOPE or not self._can_activate(db, account, pending):
+                db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
+                return False
+            # Claim the state before starting the lookup. Consent changes can still remove it.
+            db.execute("UPDATE sim_pending SET claimed=1 WHERE account=?", (account,))
+
+        floor = self._checkpoint(account)
+        with self.store.transaction() as db:
+            pending = db.execute("SELECT * FROM sim_pending WHERE account=? AND state_hash=? AND claimed=1",
+                                 (account, state_hash)).fetchone()
+            if not pending:
                 return False
             db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
-            user = db.execute("SELECT * FROM accounts WHERE id=? AND expires>?", (account,self.clock())).fetchone()
-            if not user or not has_consent(user) or pending["expires"]<=self.clock() or pending["policy"]!=POLICY or not approved or scope!=SCOPE:
+            if not self._can_activate(db, account, pending):
                 return False
-            floor = self.provider.checkpoint(account, db)
             previous = db.execute("SELECT generation FROM sim_connections WHERE account=?", (account,)).fetchone()
             generation = previous[0]+1 if previous else 1
+            activated = self.clock()
             db.execute("DELETE FROM sim_connections WHERE account=?", (account,))
             db.execute("INSERT INTO sim_connections(account,generation,status,policy,retain,activated,floor,cursor,watch_until,coverage,epoch,processed) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
-                       (account,generation,"active",POLICY,pending["retain"],self.clock(),floor,floor,
-                        self.clock()+7*DAY,"catching_up",self.epoch))
+                       (account,generation,"active",POLICY,pending["retain"],activated,floor,floor,
+                        activated+7*DAY,"catching_up",self.epoch))
             self.record_permissions(db,account,True,True,bool(pending["retain"]),"authorize")
             return True
 
+    def _can_activate(self, db, account, pending):
+        now = self.clock()
+        user = db.execute("SELECT consent,consent_version FROM accounts WHERE id=? AND expires>?",
+                          (account, now)).fetchone()
+        return bool(user and has_consent(user) and pending["expires"] > now and pending["policy"] == POLICY)
+
+    def _checkpoint(self, account):
+        try:
+            return self.provider.checkpoint(account)
+        except TemporaryFailure as exc:
+            raise HTTPException(503, "Simulated mailbox checkpoint unavailable") from exc
+
     def active(self, db, account):
+        return self._authorized_connection(db, account, "active")
+
+    def _authorized_connection(self, db, account, status):
         return db.execute("""SELECT c.* FROM sim_connections c JOIN accounts a ON a.id=c.account JOIN sim_permissions p ON p.account=c.account
-          WHERE c.account=? AND c.status='active' AND c.epoch=? AND c.policy=?
+          WHERE c.account=? AND c.status=? AND c.epoch=? AND c.policy=?
           AND p.policy=c.policy AND p.scanning=1 AND p.processing=1
           AND a.consent=1 AND a.consent_version=? AND a.expires>?""",
-          (account,self.epoch,POLICY,CONSENT_VERSION,self.clock())).fetchone()
+          (account,status,self.epoch,POLICY,CONSENT_VERSION,self.clock())).fetchone()
 
     def stop(self, db, account, status):
         db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
@@ -184,18 +212,19 @@ class Ingestion:
             db.execute("DELETE FROM sim_results WHERE account=?", (account,))
             self.provider.clear(account, db)
 
-    def control(self, db, user, action):
-        account=user["id"]
-        if action in ("pause","disconnect"):
-            self.stop(db,account,"paused" if action=="pause" else "disconnected")
-        elif action=="resume":
-            row=db.execute("SELECT * FROM sim_connections WHERE account=?", (account,)).fetchone()
-            if not row or row["status"]!="paused" or row["epoch"]!=self.epoch or not has_consent(user) or not all(self.permissions(db,account)[k] for k in ("scanning","processing")):
+    def resume(self, account):
+        with self.store.transaction(read_only=True) as db:
+            before = self._authorized_connection(db, account, "paused")
+            if not before:
                 raise conflict()
-            # A pause is a coverage gap; do not import messages received during it.
-            floor=self.provider.checkpoint(account, db)
-            db.execute("UPDATE sim_connections SET status='active', floor=?, cursor=?, activated=?, coverage='gap' WHERE account=?",
-                       (floor,floor,self.clock(),account))
+
+        floor = self._checkpoint(account)
+        with self.store.transaction() as db:
+            current = self._authorized_connection(db, account, "paused")
+            if not current or current["generation"] != before["generation"]:
+                raise conflict()
+            db.execute("""UPDATE sim_connections SET status='active', floor=?, cursor=?, activated=?, coverage='gap'
+                          WHERE account=?""", (floor, floor, self.clock(), account))
 
     def synchronize(self, account):
         with self.store.transaction(read_only=True) as db:
@@ -239,7 +268,7 @@ class Ingestion:
                 coverage = "catching_up" if len(refs) == PAGE else "current"
                 for ref in refs:
                     cursor = max(cursor, ref.sequence)
-                    if not ref.inbox or ref.sequence <= current["floor"] or ref.received < current["activated"]:
+                    if not ref.inbox or ref.sequence <= current["floor"] or ref.received <= current["activated"]:
                         continue
                     if ref.received <= last_sync - DAY:
                         gap = True

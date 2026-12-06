@@ -76,6 +76,110 @@ def test_authorization_state_scope_denial_and_replay(sim):
     assert c.get("/simulation").json()["status"]=="active"
 
 
+def test_pending_activation_yields_to_withdrawal_and_new_authorization(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    state = begin(client)
+    entered, release = threading.Event(), threading.Event()
+    checkpoint = ingestion.provider.checkpoint
+
+    def delay_first_checkpoint(*args):
+        floor = checkpoint(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", delay_first_checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(callback, client, state)
+        try:
+            assert entered.wait(3)
+            assert pool.submit(callback, client, state).result(timeout=3).status_code == 400
+            withdrawal = pool.submit(client.post, "/simulation/permissions/withdraw", json={"permission": "retain"})
+            assert not withdrawal.result(timeout=3).json()["permissions"]["retain"]
+            new_state = begin(client, retain=False)
+        finally:
+            release.set()
+        assert older.result(timeout=5).status_code == 400
+    assert callback(client, new_state).status_code == 200
+    assert not client.get("/simulation").json()["permissions"]["retain"]
+
+
+def test_disconnect_rejects_a_resume_with_a_pending_checkpoint(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    connect(client)
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    entered, release = threading.Event(), threading.Event()
+    checkpoint = ingestion.provider.checkpoint
+
+    def delayed_checkpoint(*args):
+        floor = checkpoint(*args)
+        entered.set()
+        assert release.wait(5)
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", delayed_checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resume = pool.submit(client.post, "/simulation/control", json={"action": "resume"})
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+        finally:
+            release.set()
+        assert resume.result(timeout=5).status_code == 409
+    assert client.get("/simulation").json()["status"] == "disconnected"
+
+
+def test_resume_skips_a_message_arriving_before_activation_at_the_same_time(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    instant = clock()
+    monkeypatch.setattr(ingestion, "clock", lambda: instant)
+    monkeypatch.setattr(ingestion.provider, "clock", lambda: instant)
+    checkpoint = ingestion.provider.checkpoint
+    arrivals = []
+
+    def arrive_after_checkpoint(mailbox, db=None):
+        floor = checkpoint(mailbox, db)
+        if db is None and not arrivals:
+            arrivals.append(ingestion.provider.inject(mailbox))
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", arrive_after_checkpoint)
+    assert client.post("/simulation/control", json={"action": "resume"}).status_code == 200
+    assert arrivals == [1]
+    instant += 1
+    assert ingestion.provider.inject(account, fixture=1) == 2
+    dashboard = client.post("/simulation/tick").json()
+    assert dashboard["jobs"] == {"done": 1} and dashboard["coverage"] == "gap"
+    with ingestion.store.transaction(read_only=True) as db:
+        assert [row["seq"] for row in db.execute("SELECT seq FROM sim_results")] == [2]
+
+
+def test_checkpoint_failure_consumes_activation_and_leaves_resume_retryable(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    checkpoint = ingestion.provider.checkpoint
+
+    def unavailable(*_args):
+        raise TemporaryFailure()
+
+    state = begin(client)
+    with monkeypatch.context() as patch:
+        patch.setattr(ingestion.provider, "checkpoint", unavailable)
+        assert callback(client, state).status_code == 503
+    assert callback(client, state).status_code == 400
+    connect(client)
+
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(ingestion.provider, "checkpoint", unavailable)
+        assert client.post("/simulation/control", json={"action": "resume"}).status_code == 503
+    assert client.get("/simulation").json()["status"] == "paused"
+    assert client.post("/simulation/control", json={"action": "resume"}).status_code == 200
+
+
 def test_inbox_activation_dedup_and_privacy(sim):
     c,s,a,clock=sim
     s.provider.inject(a)

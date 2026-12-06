@@ -12,7 +12,9 @@ The scheduler and manual sync take a read-only snapshot of current consent, conn
 
 The message worker retrieves synthetic fixtures outside the ingestion transaction. It checks the current consent, connection generation and job lease before retrieval, checks again before analyzing the returned text, and checks a final time before committing. Disconnect and lease replacement can complete while retrieval waits. The worker discards late responses from a disconnected account or a replaced lease. A separate check at commit protects against withdrawal during analysis.
 
-The application still constructs `SimulatedProvider`. Mailbox activation and resume still take a checkpoint within the simulator's transaction. A production connector would need to move those operations outside SQLite transactions, fence their results against consent changes, and coordinate external watch operations per connection.
+Activation claims the one-use authorization state before reading the mailbox checkpoint. It then rechecks that the claimed state is still current, unexpired, and backed by consent before activating the mailbox. Resume checks that authorization and the paused connection generation still match after reading the checkpoint. Both lookups run outside the ingestion transaction. If a checkpoint is temporarily unavailable, activation needs a fresh authorization and resume can be retried. Only fixture timestamps strictly after the completed activation or resume are eligible for processing. This omits messages at the boundary when their ordering cannot be established by time.
+
+The application still constructs `SimulatedProvider`. Dashboard and synthetic notification checks still read local fixture progress from SQLite. A live connector would need its own durable provider state and coordination of external watch operations per connection.
 
 | Live Gmail design item | Proposed behavior for a separately authorized increment |
 | --- | --- |

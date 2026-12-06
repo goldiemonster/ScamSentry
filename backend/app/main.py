@@ -191,10 +191,18 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
 
     @app.post("/simulation/control")
     def control(body: SimControl, authorization: str = Depends(credentials)):
+        ingestion = app.state.ingestion
+        if body.action == "resume":
+            with app.state.store.transaction(read_only=True) as db:
+                account = authenticate(db, authorization)["id"]
+            ingestion.resume(account)
+            with app.state.store.transaction(read_only=True) as db:
+                user = authenticate(db, authorization)
+                return ingestion.dashboard(db, user["id"])
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
-            app.state.ingestion.control(db, user, body.action)
-            return app.state.ingestion.dashboard(db, user["id"])
+            ingestion.stop(db, user["id"], "paused" if body.action == "pause" else "disconnected")
+            return ingestion.dashboard(db, user["id"])
 
     @app.post("/simulation/inject")
     def inject(body: SimFixture, authorization: str = Depends(credentials)):

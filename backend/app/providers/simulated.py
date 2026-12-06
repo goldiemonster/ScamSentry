@@ -48,7 +48,7 @@ class SimulatedProvider:
             return n
 
     def checkpoint(self, account, db=None):
-        with self.transaction(db) as conn:
+        with self.transaction(db, read_only=True) as conn:
             row = conn.execute("SELECT sequence FROM sim_mailboxes WHERE account=?", (account,)).fetchone()
             return row[0] if row else 0
 
