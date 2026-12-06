@@ -45,8 +45,16 @@ The fixture endpoints require the local bearer token. Grant general analysis con
 | `POST /simulation/gmail/inject` with `{"fixture": 0}` | Add one of the fixed fixture samples by its number, from 0 through 2. Set `inbox` to `false` to simulate a fixture outside the Inbox. |
 | `GET /simulation/gmail` | Read the connection state, pending sync indicator, job totals, and retained summaries. |
 | `DELETE /simulation/gmail` | Remove the fixture connection and its data. |
+| `PUT /simulation/gmail/warning-consent` with `{"granted": true}` or `{"granted": false}` | Change local Gmail fixture warning consent. Opt-in requires active summary retention. |
+| `GET /simulation/gmail/warnings` | Read authorized fixture warnings for the current connection. |
 
-In the React app, grant analysis consent and open **Gmail fixture mailbox**. Approve Inbox scanning and local analysis, connect the mailbox, and select a practice message. The panel refreshes processing status while the connected mailbox is visible. Summary retention has a separate control and starts off. Withdrawing it immediately clears the visible summaries and checks the server for confirmation. The original simulator remains available through **Simulated Gmail coverage**. The Gmail fixture path's personal alert integration remains separate work.
+In the React app, grant analysis consent and open **Gmail fixture mailbox**. Approve Inbox scanning and local analysis, connect the mailbox, and select a practice message. The panel refreshes processing status while the connected mailbox is visible. Summary retention has a separate control and starts off. Withdrawing it immediately clears the visible summaries and checks the server for confirmation. The original simulator remains available through **Simulated Gmail coverage**.
+
+### Gmail fixture warnings
+
+Warning consent starts off on each fixture connection and uses the Gmail summary retention grant for that connection. The worker captures both grants when it claims a message. It saves a warning only for a message received after both grants and only if they remain current when it commits the assessment. It uses the existing personal-alert policy for priority, category, and static guidance. The warning and its retained assessment commit together. Warning withdrawal removes warnings, while retention withdrawal removes both the summaries and their warnings. Regranting retention requires a fresh warning opt-in.
+
+This milestone makes warnings available through the local fixture API. The existing personal alert inbox, reminders, and simulated prompts still use their original source. The next integration needs source-aware inbox reads and actions.
 
 Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
 

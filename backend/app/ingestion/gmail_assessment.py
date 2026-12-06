@@ -7,11 +7,13 @@ from enum import StrEnum
 from sqlite3 import Connection
 from typing import Protocol
 
+from app.alerts.policy import decide
 from app.detection.engine import assess
 from app.providers.base import Revoked, TemporaryFailure, Unavailable
 
 from .gmail_retention import GmailAssessmentRetention, RetentionGrant, RiskSummary
 from .gmail_sync import GmailHistorySync
+from .gmail_warnings import GmailFixtureWarnings, WarningGrant
 
 LEASE_SECONDS = 30
 MAX_ATTEMPTS = 4
@@ -61,6 +63,7 @@ class _Job:
     lease_token: str
     attempts: int
     retention_grant: RetentionGrant | None
+    warning_grant: WarningGrant | None
 
     def accepts(self, metadata: FixtureMetadata) -> bool:
         return (metadata.message_id == self.message_id and "INBOX" in metadata.labels
@@ -71,11 +74,13 @@ class GmailAssessmentWorker:
     def __init__(self, history: GmailHistorySync):
         self.history = history
         self.retention = GmailAssessmentRetention(history)
+        self.warnings = GmailFixtureWarnings(self.retention)
 
     def _claim(self, account: str) -> _Job | None:
         with self.history.store.transaction() as db:
             now = self.history.clock()
             self.retention.purge_expired(db, now)
+            self.warnings.purge_expired(db, now)
             connection = self.history.active_connection(db, account)
             if connection is None:
                 return None
@@ -96,7 +101,8 @@ class GmailAssessmentWorker:
                        WHERE connection_id = ? AND message_id = ?""",
                        (token, now + LEASE_SECONDS, connection_id, candidate["message_id"]))
             return _Job(account, connection_id, connection["activated_at"], candidate["message_id"], token,
-                        candidate["attempts"] + 1, self.retention.active_grant(db, connection_id))
+                        candidate["attempts"] + 1, self.retention.active_grant(db, connection_id),
+                        self.warnings.active_grant(db, connection_id))
 
     def _owns_lease(self, db: Connection, job: _Job) -> bool:
         connection = self.history.active_connection(db, job.account)
@@ -112,7 +118,7 @@ class GmailAssessmentWorker:
             return self._owns_lease(db, job)
 
     def _finish(self, job: _Job, status: AssessmentStatus, summary: RiskSummary | None = None,
-                received_at: float | None = None) -> AssessmentOutcome:
+                received_at: float | None = None, decision: tuple[str, str] | None = None) -> AssessmentOutcome:
         with self.history.store.transaction() as db:
             if not self._owns_lease(db, job):
                 return AssessmentOutcome(AssessmentStatus.SUPERSEDED)
@@ -128,7 +134,11 @@ class GmailAssessmentWorker:
                            WHERE connection_id = ? AND message_id = ?""",
                            ("pending" if retry else status.value, due_at, job.connection_id, job.message_id))
                 if summary is not None and received_at is not None:
-                    self.retention.record_if_allowed(db, job.connection_id, job.retention_grant, received_at, summary)
+                    retained = self.retention.record_if_allowed(db, job.connection_id, job.retention_grant,
+                                                                received_at, summary)
+                    if retained and job.warning_grant is not None and decision is not None:
+                        self.warnings.record_if_allowed(db, job.connection_id, job.warning_grant,
+                                                        received_at, summary, decision)
         return AssessmentOutcome(status, summary)
 
     def work(self, account: str, mailbox: FixtureMailbox) -> AssessmentOutcome:
@@ -158,4 +168,6 @@ class GmailAssessmentWorker:
             return AssessmentOutcome(AssessmentStatus.SUPERSEDED)
         result = assess(message.text)
         summary = RiskSummary(job.message_id, result["risk_level"], result["assessment_status"], result["engine_version"])
-        return self._finish(job, AssessmentStatus.ASSESSED, summary, min(metadata.received_at, message.metadata.received_at))
+        decision = decide(result) if job.warning_grant is not None else None
+        return self._finish(job, AssessmentStatus.ASSESSED, summary,
+                            min(metadata.received_at, message.metadata.received_at), decision)

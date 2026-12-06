@@ -69,17 +69,18 @@ class GmailAssessmentRetention:
         return RetentionGrant(row["generation"], row["updated_at"]) if row else None
 
     def record_if_allowed(self, db: Connection, connection_id: str, admission: RetentionGrant | None,
-                          received_at: float, summary: RiskSummary) -> None:
+                          received_at: float, summary: RiskSummary) -> bool:
         """Save a summary inside the transaction that completes an authorized lease."""
         if (admission is None or received_at <= admission.granted_at
                 or self.active_grant(db, connection_id) != admission):
-            return
+            return False
         now = self.history.clock()
         db.execute("""INSERT INTO gmail_assessment_summaries
                    (connection_id, message_id, grant_generation, risk_level, assessment_status, engine_version,
                     created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                    (connection_id, summary.message_id, admission.generation, summary.risk_level,
                     summary.assessment_status, summary.engine_version, now, now + RETENTION_SECONDS))
+        return True
 
     def recent(self, account: str) -> tuple[RiskSummary, ...]:
         with self.history.store.transaction(read_only=True) as db:

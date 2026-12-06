@@ -14,7 +14,7 @@ class _Authorize(BaseModel):
     processing: bool
 
 
-class _Retention(BaseModel):
+class _Consent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     granted: bool
 
@@ -48,10 +48,19 @@ def router(ingestion, credentials, scheduler):
         return {"connected": True}
 
     @api.put("/retention")
-    def retention(body: _Retention, user=Depends(current_user)):
+    def retention(body: _Consent, user=Depends(current_user)):
         if not ingestion.worker.retention.set_retention(user["id"], body.granted):
             raise HTTPException(409, "Synthetic Gmail connection is not active")
         return {"retention": body.granted}
+
+    @api.put("/warning-consent")
+    def warning_consent(body: _Consent, user=Depends(current_user)):
+        ingestion.worker.warnings.set_permission(user["id"], body.granted)
+        return {"granted": body.granted}
+
+    @api.get("/warnings")
+    def warnings(user=Depends(current_user)):
+        return ingestion.worker.warnings.recent(user["id"])
 
     @api.post("/inject")
     def inject(body: _Fixture, user=Depends(current_user)):
