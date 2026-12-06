@@ -10,6 +10,7 @@ from typing import Protocol
 from app.detection.engine import assess
 from app.providers.base import Revoked, TemporaryFailure, Unavailable
 
+from .gmail_retention import GmailAssessmentRetention, RetentionGrant, RiskSummary
 from .gmail_sync import GmailHistorySync
 
 LEASE_SECONDS = 30
@@ -46,14 +47,6 @@ class AssessmentStatus(StrEnum):
 
 
 @dataclass(frozen=True)
-class RiskSummary:
-    message_id: str
-    risk_level: str
-    assessment_status: str
-    engine_version: str
-
-
-@dataclass(frozen=True)
 class AssessmentOutcome:
     status: AssessmentStatus
     summary: RiskSummary | None = None
@@ -67,6 +60,7 @@ class _Job:
     message_id: str
     lease_token: str
     attempts: int
+    retention_grant: RetentionGrant | None
 
     def accepts(self, metadata: FixtureMetadata) -> bool:
         return (metadata.message_id == self.message_id and "INBOX" in metadata.labels
@@ -76,14 +70,16 @@ class _Job:
 class GmailAssessmentWorker:
     def __init__(self, history: GmailHistorySync):
         self.history = history
+        self.retention = GmailAssessmentRetention(history)
 
     def _claim(self, account: str) -> _Job | None:
         with self.history.store.transaction() as db:
+            now = self.history.clock()
+            self.retention.purge_expired(db, now)
             connection = self.history.active_connection(db, account)
             if connection is None:
                 return None
             connection_id = connection["connection_id"]
-            now = self.history.clock()
             db.execute("""UPDATE gmail_history_candidates SET state = 'failed', lease_token = NULL, lease_until = NULL
                        WHERE connection_id = ? AND state = 'leased' AND lease_until <= ? AND attempts >= ?""",
                        (connection_id, now, MAX_ATTEMPTS))
@@ -100,7 +96,7 @@ class GmailAssessmentWorker:
                        WHERE connection_id = ? AND message_id = ?""",
                        (token, now + LEASE_SECONDS, connection_id, candidate["message_id"]))
             return _Job(account, connection_id, connection["activated_at"], candidate["message_id"], token,
-                        candidate["attempts"] + 1)
+                        candidate["attempts"] + 1, self.retention.active_grant(db, connection_id))
 
     def _owns_lease(self, db: Connection, job: _Job) -> bool:
         connection = self.history.active_connection(db, job.account)
@@ -115,7 +111,8 @@ class GmailAssessmentWorker:
         with self.history.store.transaction(read_only=True) as db:
             return self._owns_lease(db, job)
 
-    def _finish(self, job: _Job, status: AssessmentStatus, summary: RiskSummary | None = None) -> AssessmentOutcome:
+    def _finish(self, job: _Job, status: AssessmentStatus, summary: RiskSummary | None = None,
+                received_at: float | None = None) -> AssessmentOutcome:
         with self.history.store.transaction() as db:
             if not self._owns_lease(db, job):
                 return AssessmentOutcome(AssessmentStatus.SUPERSEDED)
@@ -130,6 +127,8 @@ class GmailAssessmentWorker:
                            SET state = ?, due_at = ?, lease_token = NULL, lease_until = NULL
                            WHERE connection_id = ? AND message_id = ?""",
                            ("pending" if retry else status.value, due_at, job.connection_id, job.message_id))
+                if summary is not None and received_at is not None:
+                    self.retention.record_if_allowed(db, job.connection_id, job.retention_grant, received_at, summary)
         return AssessmentOutcome(status, summary)
 
     def work(self, account: str, mailbox: FixtureMailbox) -> AssessmentOutcome:
@@ -159,4 +158,4 @@ class GmailAssessmentWorker:
             return AssessmentOutcome(AssessmentStatus.SUPERSEDED)
         result = assess(message.text)
         summary = RiskSummary(job.message_id, result["risk_level"], result["assessment_status"], result["engine_version"])
-        return self._finish(job, AssessmentStatus.ASSESSED, summary)
+        return self._finish(job, AssessmentStatus.ASSESSED, summary, min(metadata.received_at, message.metadata.received_at))

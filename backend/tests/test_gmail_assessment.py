@@ -14,20 +14,21 @@ MESSAGE_ID = "fixture-message"
 
 
 class FixtureMailbox:
-    def __init__(self, connection_id, metadata, text=FIXTURES[0]):
+    def __init__(self, connection_id, metadata, text=FIXTURES[0], requested_id=MESSAGE_ID):
         self.connection_id = connection_id
         self.current_metadata = metadata
         self.text = text
+        self.requested_id = requested_id
         self.lookups = 0
         self.reads = 0
 
     def metadata(self, connection_id, message_id):
-        assert (connection_id, message_id) == (self.connection_id, MESSAGE_ID)
+        assert (connection_id, message_id) == (self.connection_id, self.requested_id)
         self.lookups += 1
         return self.current_metadata
 
     def read_fixture(self, connection_id, message_id):
-        assert (connection_id, message_id) == (self.connection_id, MESSAGE_ID)
+        assert (connection_id, message_id) == (self.connection_id, self.requested_id)
         self.reads += 1
         return FixtureMessage(self.current_metadata, self.text)
 
