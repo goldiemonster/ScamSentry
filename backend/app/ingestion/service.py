@@ -250,6 +250,15 @@ class Ingestion:
                        sync_revision=sync_revision+1 WHERE account=?""",
                        (cursor, "gap" if gap else coverage, last_sync, watch_until, account))
 
+    def _active_lease(self, db, key, lease):
+        connection = self.active(db, key[0])
+        if not connection or connection["generation"] != key[1]:
+            return None
+        job = db.execute("""SELECT * FROM sim_jobs WHERE account=? AND generation=? AND seq=?
+                         AND lease=? AND status='leased' AND lease_until>?""",
+                         (*key, lease, self.clock())).fetchone()
+        return (connection, job) if job else None
+
     def work(self, account):
         with self.store.transaction() as db:
             c=self.active(db,account)
@@ -269,23 +278,21 @@ class Ingestion:
             key=(account,job["generation"],job["seq"])
             db.execute("UPDATE sim_jobs SET status='leased',lease=?,lease_until=?,attempts=attempts+1 WHERE account=? AND generation=? AND seq=?",
                        (lease,now+LEASE,*key))
-        # Admission and fetch serialized with revocation, then release DB during analysis.
+        # Authorize the lease before and after retrieval, then recheck at commit.
         result=None
         admitted=None
         outcome="done"
         try:
             with self.store.transaction(read_only=True) as db:
-                c=self.active(db,account)
-                if not c or c["generation"]!=key[1]:
-                    return False
-                owned=db.execute("SELECT 1 FROM sim_jobs WHERE account=? AND generation=? AND seq=? AND lease=? AND lease_until>?",
-                                 (*key,lease,self.clock())).fetchone()
-                if not owned:
+                if self._active_lease(db, key, lease) is None:
                     return False
                 if self.alerts:
                     alert_auth=self.alerts.allowed(db,account)
                     admitted=alert_auth["consent_generation"] if alert_auth else None
-                body=self.provider.fetch(account,key[2],db)
+            body = self.provider.fetch(account, key[2])
+            with self.store.transaction(read_only=True) as db:
+                if self._active_lease(db, key, lease) is None:
+                    return False
             if len(body)>10000:
                 outcome="unavailable"
             else:
@@ -308,13 +315,10 @@ class Ingestion:
                 raise
             outcome="retry"
         with self.store.transaction() as db:
-            c=self.active(db,account)
-            if not c or c["generation"]!=key[1]:
+            active_lease = self._active_lease(db, key, lease)
+            if active_lease is None:
                 return False
-            row=db.execute("SELECT * FROM sim_jobs WHERE account=? AND generation=? AND seq=? AND lease=? AND status='leased' AND lease_until>?",
-                           (*key,lease,self.clock())).fetchone()
-            if not row:
-                return False
+            c, row = active_lease
             now=self.clock()
             if outcome=="retry" and row["attempts"]<MAX_ATTEMPTS:
                 db.execute("UPDATE sim_jobs SET status='pending',due=?,lease=NULL,lease_until=NULL WHERE account=? AND generation=? AND seq=?",

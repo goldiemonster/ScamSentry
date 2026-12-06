@@ -10,7 +10,9 @@ SQLite stores only fixed fixture index, account, sequence, receive time and Inbo
 
 The scheduler and manual sync take a read-only snapshot of current consent, connection generation and synchronization revision. The simulator renews and reads a bounded history page outside that transaction. A new write transaction checks consent and the generation again. It commits the cursor and queued fixture references together only if another completed sync did not supersede the snapshot. The revision also distinguishes successful empty syncs from older requests. Expired fixture references remain ineligible and known coverage gaps persist. The additive revision column defaults to zero in older databases.
 
-The application still constructs `SimulatedProvider`. Mailbox activation, resume and message fetch still use the simulator's in-process transaction paths. A production connector would also need to move those operations outside SQLite transactions, fence their results against consent changes, and coordinate external watch operations per connection.
+The message worker retrieves synthetic fixtures outside the ingestion transaction. It checks the current consent, connection generation and job lease before retrieval, checks again before analyzing the returned text, and checks a final time before committing. Disconnect and lease replacement can complete while retrieval waits. The worker discards late responses from a disconnected account or a replaced lease. A separate check at commit protects against withdrawal during analysis.
+
+The application still constructs `SimulatedProvider`. Mailbox activation and resume still take a checkpoint within the simulator's transaction. A production connector would need to move those operations outside SQLite transactions, fence their results against consent changes, and coordinate external watch operations per connection.
 
 | Live Gmail design item | Proposed behavior for a separately authorized increment |
 | --- | --- |

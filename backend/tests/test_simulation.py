@@ -283,6 +283,80 @@ def test_worker_lease_recovery_and_unavailable(sim):
     assert c.get("/simulation").json()["jobs"]=={"done":1,"unavailable":1}
 
 
+def test_disconnect_during_message_retrieval_discards_fixture(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    assert client.put("/alerts/consent", json={"granted": True}).status_code == 200
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    fetch = ingestion.provider.fetch
+    assess = service.assess
+    assessments = []
+
+    def delayed_fetch(*args):
+        body = fetch(*args)
+        entered.set()
+        assert release.wait(5)
+        return body
+
+    def count_assessment(body):
+        assessments.append(1)
+        return assess(body)
+
+    monkeypatch.setattr(ingestion.provider, "fetch", delayed_fetch)
+    monkeypatch.setattr(service, "assess", count_assessment)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(client.post, "/simulation/tick")
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+        finally:
+            release.set()
+        status = tick.result(timeout=5).json()
+    assert status["processed"] == 0 and status["assessments"] == [] and status["jobs"] == {}
+    assert not assessments
+    assert client.get("/alerts").json() == []
+
+
+def test_reclaimed_lease_discards_late_fixture_before_analysis(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    ingestion.synchronize(account)
+    entered, release = threading.Event(), threading.Event()
+    fetch = ingestion.provider.fetch
+    assess = service.assess
+    assessments = []
+
+    def delay_first_fetch(*args):
+        body = fetch(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return body
+
+    def count_assessment(body):
+        assessments.append(1)
+        return assess(body)
+
+    monkeypatch.setattr(ingestion.provider, "fetch", delay_first_fetch)
+    monkeypatch.setattr(service, "assess", count_assessment)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.work, account)
+        try:
+            assert entered.wait(3)
+            clock.advance(service.LEASE + 1)
+            replacement = pool.submit(ingestion.work, account)
+            assert replacement.result(timeout=3)
+        finally:
+            release.set()
+        assert not older.result(timeout=5)
+    status = client.get("/simulation").json()
+    assert status["processed"] == len(assessments) == 1
+    assert status["jobs"] == {"done": 1}
+
+
 def test_revocation_during_analysis_discards_result(sim,monkeypatch):
     c,s,a,clock=sim
     connect(c)
