@@ -40,6 +40,16 @@ class GmailHistorySync:
                        message_id TEXT NOT NULL,
                        ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0, 1)),
                        PRIMARY KEY (connection_id, message_id))""")
+            candidate_columns = {row["name"] for row in db.execute("PRAGMA table_info(gmail_history_candidates)")}
+            for name, definition in (
+                ("state", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("due_at", "REAL NOT NULL DEFAULT 0"),
+                ("lease_token", "TEXT"),
+                ("lease_until", "REAL"),
+            ):
+                if name not in candidate_columns:
+                    db.execute(f"ALTER TABLE gmail_history_candidates ADD COLUMN {name} {definition}")
             db.execute("""CREATE TABLE IF NOT EXISTS gmail_history_page_tokens (
                        connection_id TEXT NOT NULL REFERENCES gmail_history_connections(connection_id) ON DELETE CASCADE,
                        token_hash TEXT NOT NULL,
@@ -69,7 +79,7 @@ class GmailHistorySync:
         with self.store.transaction() as db:
             db.execute("DELETE FROM gmail_history_connections WHERE account = ?", (account,))
 
-    def _active(self, db: sqlite3.Connection, account: str) -> sqlite3.Row | None:
+    def active_connection(self, db: sqlite3.Connection, account: str) -> sqlite3.Row | None:
         return db.execute("""SELECT c.* FROM gmail_history_connections c JOIN accounts a ON a.id = c.account
                           WHERE c.account = ? AND a.expires > ? AND a.consent = 1 AND a.consent_version = ?""",
                           (account, self.clock(), CONSENT_VERSION)).fetchone()
@@ -77,7 +87,7 @@ class GmailHistorySync:
     def sync(self, account: str, fetch: FetchConnectionHistory) -> SyncStatus:
         """Fetch and apply one history page for the current connection."""
         with self.store.transaction(read_only=True) as db:
-            before = self._active(db, account)
+            before = self.active_connection(db, account)
         if before is None:
             return SyncStatus.INACTIVE
         if before["recovery_required"]:
@@ -91,7 +101,7 @@ class GmailHistorySync:
             batch = None
 
         with self.store.transaction() as db:
-            current = self._active(db, account)
+            current = self.active_connection(db, account)
             if (current is None or current["connection_id"] != connection_id
                     or current["revision"] != before["revision"]):
                 return SyncStatus.SUPERSEDED

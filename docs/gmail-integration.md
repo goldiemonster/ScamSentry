@@ -22,9 +22,15 @@ The application still constructs `SimulatedProvider`. Dashboard and synthetic no
 
 `GmailHistorySync` applies one page per call using a fixture transport bound to the connection ID. It saves candidate IDs and the next page token in one SQLite transaction. On the final page it marks staged IDs ready and advances the committed cursor in the same transaction. Candidate IDs are unique per connection. After reopening the database, a caller resumes from the saved token. Previously seen continuation tokens are hashed and tracked until the scan ends so a token cycle between calls cannot silently save more pages.
 
-The store checks consent, account expiry, connection ID and local revision before applying a result. General consent withdrawal, a consent policy change, an explicit fixture disconnect, or account deletion removes connection state and candidates. A temporary failure leaves saved progress intact. An expired cursor discards the unfinished scan, retains prior completed candidates and stops further paging until recovery is handled. The application still uses the existing simulator. The new service has no HTTP route or candidate consumer.
+The store checks consent, account expiry, connection ID and local revision before applying a result. General consent withdrawal, a consent policy change, an explicit fixture disconnect, or account deletion removes connection state and candidates. A temporary failure leaves saved progress intact. An expired cursor discards the unfinished scan, retains prior completed candidates and stops further paging until recovery is handled.
 
-Before fetching message text, app integration must check present Inbox membership, consent and the stored activation time. Candidate retention and draining belong with that consumer. Expired cursors need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
+### Offline assessment of staged IDs
+
+`GmailAssessmentWorker` leases one candidate ID from a completed scan and gets fixture metadata before requesting text. It requires a matching ID, current Inbox membership, and a receive time strictly after activation. It verifies the same rules against metadata returned with the text. It rechecks consent, the current connection, and its unexpired lease before each provider read, before analysis and before completing the job. An expired lease can be reclaimed, and temporary fixture errors back off for up to four attempts.
+
+The worker uses the existing detector and returns an in-memory risk summary. SQLite keeps the candidate ID, lease, and processing state. Message text and risk summaries are held in memory. Marking a candidate assessed completes it even if its immediate caller exits before reading the summary. This increment uses the offline fixture interface. Application scheduling, durable storage with retention consent, and alert delivery remain separate work.
+
+Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
 
 | Live Gmail design item | Proposed behavior for a separately authorized increment |
 | --- | --- |
