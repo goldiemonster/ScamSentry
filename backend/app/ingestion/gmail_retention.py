@@ -84,17 +84,17 @@ class GmailAssessmentRetention:
     def recent(self, account: str) -> tuple[RiskSummary, ...]:
         with self.history.store.transaction(read_only=True) as db:
             connection = self.history.active_connection(db, account)
-            if connection is None:
-                return ()
-            connection_id = connection["connection_id"]
-            grant = self.active_grant(db, connection_id)
-            if grant is None:
-                return ()
-            rows = db.execute("""SELECT message_id, risk_level, assessment_status, engine_version
-                               FROM gmail_assessment_summaries WHERE connection_id = ? AND grant_generation = ?
-                               AND expires_at > ? ORDER BY created_at DESC, message_id LIMIT 20""",
-                              (connection_id, grant.generation, self.history.clock())).fetchall()
-            return tuple(RiskSummary(*row) for row in rows)
+            return self.summaries(db, connection["connection_id"]) if connection else ()
+
+    def summaries(self, db: Connection, connection_id: str) -> tuple[RiskSummary, ...]:
+        grant = self.active_grant(db, connection_id)
+        if grant is None:
+            return ()
+        rows = db.execute("""SELECT message_id, risk_level, assessment_status, engine_version
+                           FROM gmail_assessment_summaries WHERE connection_id = ? AND grant_generation = ?
+                           AND expires_at > ? ORDER BY created_at DESC, message_id LIMIT 20""",
+                          (connection_id, grant.generation, self.history.clock())).fetchall()
+        return tuple(RiskSummary(*row) for row in rows)
 
     def purge_expired(self, db: Connection, now: float) -> None:
         db.execute("DELETE FROM gmail_assessment_summaries WHERE expires_at <= ?", (now,))

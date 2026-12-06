@@ -14,7 +14,7 @@ The message worker retrieves synthetic fixtures outside the ingestion transactio
 
 Activation claims the one-use authorization state before reading the mailbox checkpoint. It then rechecks that the claimed state is still current, unexpired, and backed by consent before activating the mailbox. Resume checks that authorization and the paused connection generation still match after reading the checkpoint. Both lookups run outside the ingestion transaction. If a checkpoint is temporarily unavailable, activation needs a fresh authorization and resume can be retried. Only fixture timestamps strictly after the completed activation or resume are eligible for processing. This omits messages at the boundary when their ordering cannot be established by time.
 
-The application still constructs `SimulatedProvider`. Dashboard and synthetic notification checks still read local fixture progress from SQLite. A live connector would need its own durable provider state and coordination of external watch operations per connection.
+The original simulator uses `SimulatedProvider`. Its dashboard and synthetic notification checks read local fixture progress from SQLite. The application also has a separate Gmail-shaped fixture path.
 
 ### Offline Gmail history adapter
 
@@ -30,7 +30,23 @@ The store checks consent, account expiry, connection ID and local revision befor
 
 The worker uses the existing detector and returns a risk summary. SQLite always keeps the candidate ID, lease, and processing state. A separate, versioned retention opt-in starts off for each fixture connection. With an active grant, the worker saves only the message ID, risk level, assessment status, detector version and retention metadata. Fixture text stays in memory. The opt-in applies to messages received strictly after the grant. The same grant must remain current from claim to completion so a withdrawal or regrant cannot admit earlier work. Saving a summary and completing its lease share one transaction.
 
-Retention withdrawal deletes the saved summaries and leaves fixture assessment available. Disconnect, general consent withdrawal or local account deletion also clears them through the connection. The worker purges expired summaries when it runs, and reads exclude expired rows. Summaries expire after at most 90 days or earlier when the local account or its connection is removed. The fixture interface exposes these controls and recent summaries. Application scheduling and alert delivery remain separate work.
+Retention withdrawal deletes the saved summaries and leaves fixture assessment available. Disconnect, general consent withdrawal or local account deletion also clears them through the connection. The worker purges expired summaries when it runs, and reads exclude expired rows. Summaries expire after at most 90 days or earlier when the local account or its connection is removed.
+
+### Scheduled Gmail fixture flow
+
+The app's existing local scheduler now also services explicitly connected Gmail fixture accounts. Each cycle visits a page of up to 20 accounts, reads one history page per account, and attempts up to 20 assessments per account. A fixture scan pages through a fixed snapshot so arrivals between pages are handled by a later scan. The fixture mailbox, staged IDs, processing state and opted-in summaries survive reopening the SQLite database. Fixture rows store the selected sample number and synthetic metadata. Text comes from the fixed fixture catalog in memory.
+
+The fixture endpoints require the local bearer token. Grant general analysis consent before opening a Gmail fixture connection. The standard server processes the fixture mailbox automatically.
+
+| Request | Behavior |
+| --- | --- |
+| `POST /simulation/gmail/connect` with `{"scanning": true, "processing": true}` | Open a fixture connection. Retention starts off. |
+| `PUT /simulation/gmail/retention` with `{"granted": true}` or `{"granted": false}` | Change summary retention for the authenticated fixture connection. |
+| `POST /simulation/gmail/inject` with `{"fixture": 0}` | Add one of the fixed fixture samples by its number, from 0 through 2. Set `inbox` to `false` to simulate a fixture outside the Inbox. |
+| `GET /simulation/gmail` | Read the connection state, pending sync indicator, job totals, and retained summaries. |
+| `DELETE /simulation/gmail` | Remove the fixture connection and its data. |
+
+The existing React interface still shows the original simulator. The Gmail-shaped path is available through the local API, and alert delivery is separate work.
 
 Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
 

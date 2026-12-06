@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.security import Store, authenticate, has_consent, record_consent, unauthorized
 from app.limits import RequestLimits
 from app.detection.engine import assess
+from app.ingestion.gmail_fixture import GmailFixtureIngestion
+from app.ingestion.gmail_fixture_api import router as gmail_fixture_router
 from app.ingestion.service import Ingestion
 from app.ingestion.scheduler import Scheduler
 from app.providers.simulated import SimulatedProvider
@@ -97,7 +99,9 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
     app.state.ingestion = Ingestion(app.state.store, SimulatedProvider(app.state.store, clock), clock)
     app.state.alerts = Alerts(app.state.store, clock)
     app.state.ingestion.alerts = app.state.alerts
-    app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
+    app.state.gmail_fixtures = GmailFixtureIngestion(app.state.store, clock)
+    app.state.scheduler = (Scheduler(app.state.ingestion, scheduler_interval, gmail_fixtures=app.state.gmail_fixtures)
+                           if scheduler_interval is not None else None)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
     app.add_middleware(RequestLimits, rate=rate)
@@ -118,6 +122,7 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
         return values[0]
 
     app.include_router(alert_router(app.state.store,app.state.alerts,credentials))
+    app.include_router(gmail_fixture_router(app.state.gmail_fixtures, credentials, app.state.scheduler))
 
     @app.get("/health")
     def health():
