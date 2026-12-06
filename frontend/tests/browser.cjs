@@ -31,7 +31,7 @@ async function pressUsingKeyboard(page, control) {
   throw new Error('Gmail fixture control was not reachable by keyboard')
 }
 
-async function runGmailFixtureFlow(page) {
+async function runGmailFixtureFlow(page, token) {
   const panel = page.getByRole('region', {name: 'Gmail fixture mailbox', exact: true})
   const connect = panel.getByRole('button', {name: 'Connect Gmail fixture mailbox', exact: true})
   await connect.waitFor()
@@ -61,14 +61,13 @@ async function runGmailFixtureFlow(page) {
   await warningsOn.waitFor()
   await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
   await panel.getByText(/1 assessed\./).waitFor()
-  const summary = panel.getByRole('listitem').filter({hasText: 'Practice message 1'})
+  const summary = panel.getByRole('listitem').filter({hasText: /Practice message 1$/})
   await summary.getByText('High risk', {exact: true}).waitFor()
 
   const personalAlerts = page.getByRole('region', {name: 'Personal alerts', exact: true})
   const refreshAlerts = personalAlerts.getByRole('button', {name: 'Refresh personal alerts'})
-  await pressUsingKeyboard(page, refreshAlerts)
   const gmailWarning = personalAlerts.getByRole('article').filter({hasText: 'Gmail fixture · Inbox only.'})
-  await gmailWarning.getByRole('heading', {name: 'High risk: Possible family impersonation'}).waitFor()
+  await gmailWarning.getByRole('heading', {name: 'High risk: Possible family impersonation'}).waitFor({timeout: 8000})
   await pressUsingKeyboard(page, gmailWarning.getByRole('button', {name: 'Review verification details'}))
   await gmailWarning.getByText(/Warning signs are not proof of fraud/).waitFor()
   assert.equal(await gmailWarning.getByRole('button', {name: 'Remind me in one hour'}).count(), 0)
@@ -97,10 +96,22 @@ async function runGmailFixtureFlow(page) {
 
   await pressUsingKeyboard(page, enableWarnings)
   await warningsOn.waitFor()
+  for (let count = 0; count < 10; count++) {
+    const response = await page.request.post('http://127.0.0.1:5173/api/simulation/gmail/inject', {
+      headers: {Authorization: 'Bearer ' + token}, data: {fixture: 0},
+    })
+    assert.equal(response.status(), 200)
+  }
+  await panel.getByText(/11 assessed\./).waitFor()
+  await personalAlerts.getByRole('button', {name: 'Next warnings'}).click()
+  const previous = personalAlerts.getByRole('button', {name: 'Previous warnings'})
+  await legacyWarning.waitFor()
+  assert(await previous.isEnabled())
   await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
-  await panel.getByText(/2 assessed\./).waitFor()
-  await pressUsingKeyboard(page, refreshAlerts)
+  await panel.getByText(/12 assessed\./).waitFor()
   await gmailWarning.getByText('Gmail fixture · Inbox only. Not acknowledged', {exact: true}).waitFor()
+  assert(await previous.isEnabled())
+  await previous.click()
 
   await page.route('**/api/simulation/gmail', fail)
   await pressUsingKeyboard(page, refresh)
@@ -110,20 +121,43 @@ async function runGmailFixtureFlow(page) {
   await pressUsingKeyboard(page, refresh)
   await summary.waitFor()
 
+  const alertPage = '**/api/alerts/page?*'
+  const captured = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const holdOldInbox = async route => {
+    const response = await route.fetch()
+    if ((await response.json()).summary.gmail_fixture.total === 12) {
+      captured.resolve(route.request())
+      await release.promise
+    }
+    await route.fulfill({response})
+  }
+  await page.route(alertPage, holdOldInbox)
   const confirmedWithdrawal = page.waitForResponse(async response => {
     if (!response.url().endsWith('/api/simulation/gmail') || response.request().method() !== 'GET' || !response.ok()) return false
     return (await response.json()).retention === false
   })
-  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Withdraw Gmail summary retention'}))
+  try {
+    await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
+    const delayedRead = await Promise.race([captured.promise, new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('Expected an automatic inbox read after assessment')), 10000).unref()
+    })])
+    const cancelledRead = page.waitForEvent('requestfailed', {predicate: request => request === delayedRead})
+    await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Withdraw Gmail summary retention'}))
+    await cancelledRead
+  } finally {
+    release.resolve()
+    await page.unroute(alertPage, holdOldInbox)
+  }
   await gmailWarning.waitFor({state: 'detached'})
   await legacyWarning.waitFor()
   await panel.getByText('Summary retention is off.', {exact: true}).waitFor()
   await warningsOff.waitFor()
   await panel.getByText('No saved Gmail assessments.', {exact: true}).waitFor()
   assert.deepEqual((await (await confirmedWithdrawal).json()).assessments, [])
-  const inboxAfterWithdrawal = page.waitForResponse(response => response.url().includes('/api/alerts?'))
+  const inboxAfterWithdrawal = page.waitForResponse(response => response.url().includes('/api/alerts/page?'))
   await pressUsingKeyboard(page, refreshAlerts)
-  const remainingAlerts = await (await inboxAfterWithdrawal).json()
+  const {items: remainingAlerts} = await (await inboxAfterWithdrawal).json()
   assert.equal(remainingAlerts.length, 1)
   assert.equal(remainingAlerts[0].source, undefined)
   await gmailWarning.waitFor({state: 'detached'})
@@ -131,11 +165,11 @@ async function runGmailFixtureFlow(page) {
   const selectedFixture = page.waitForRequest(request => request.url().endsWith('/api/simulation/gmail/inject'))
   await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
   assert.equal((await selectedFixture).postDataJSON().fixture, 1)
-  await panel.getByText(/3 assessed\./).waitFor()
+  await panel.getByText(/14 assessed\./).waitFor()
   assert.equal(await summary.count(), 0)
   await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Disconnect Gmail fixture mailbox'}))
   await panel.getByText('Gmail fixture mailbox disconnected.', {exact: true}).waitFor()
-  console.log('GMAIL_FIXTURE_BROWSER keyboard consent, action failure recovery, inbox acknowledgment, and separate withdrawals passed')
+  console.log('GMAIL_FIXTURE_BROWSER keyboard consent, automatic inbox updates, pagination, and delayed read cancellation passed')
 }
 
 async function run(){
@@ -180,7 +214,7 @@ async function run(){
     const a=await page.evaluate(async()=>{const r=await axe.run({runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa']}});return r.violations.filter(v=>['serious','critical'].includes(v.impact)).map(v=>v.id)})
     assert.deepEqual(a,[])
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
-    await runGmailFixtureFlow(page)
+    await runGmailFixtureFlow(page, token)
     await page.setViewportSize({width:320,height:844})
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
     await page.getByRole('button',{name:'Withdraw assessment retention'}).click()

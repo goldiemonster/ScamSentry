@@ -58,8 +58,15 @@ def test_mixed_pages_sort_together_and_gmail_revocation_preserves_legacy(tmp_pat
         status = client.get("/alerts/summary").json()
         assert status["unread"] == status["total"] == 2
         assert status["gmail_fixture"] == {"effective": True, "total": 1, "unread": 1}
+        page = client.get("/alerts/page?limit=1&offset=1").json()
+        assert page["summary"] == status
+        assert [item["id"] for item in page["items"]] == [gmail_id]
 
         assert client.put(GMAIL + "/retention", json={"granted": False}).status_code == 200
+        assert client.get(GMAIL).json()["warning_count"] == 0
+        page = client.get("/alerts/page").json()
+        assert page["summary"]["gmail_fixture"]["total"] == 0
+        assert [item["id"] for item in page["items"]] == [legacy_id]
         assert [item["id"] for item in client.get("/alerts").json()] == [legacy_id]
         assert client.get("/alerts/" + gmail_id).status_code == 404
         assert client.post("/alerts/" + gmail_id + "/acknowledge").status_code == 404

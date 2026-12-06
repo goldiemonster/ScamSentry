@@ -125,14 +125,15 @@ class GmailFixtureIngestion:
     def status(self, db: Connection, account: str) -> dict:
         connection = self.history.active_connection(db, account)
         if connection is None:
-            return {"connected": False, "retention": False, "warning_consent": False, "recovery_required": False,
+            return {"connected": False, "retention": False, "warning_consent": False, "warning_count": 0, "recovery_required": False,
                     "sync_pending": False, "jobs": {}, "assessments": []}
         connection_id = connection["connection_id"]
         grant = self.worker.retention.active_grant(db, connection_id)
+        warning_consent, warning_count, _ = self.worker.warnings.counts(db, account)
         jobs = dict(db.execute("""SELECT CASE WHEN ready = 0 THEN 'staged' ELSE state END, count(*)
                                FROM gmail_history_candidates WHERE connection_id = ? GROUP BY 1""", (connection_id,)))
         return {"connected": True, "retention": grant is not None,
-                "warning_consent": grant is not None and self.worker.warnings.active_grant(db, connection_id) is not None,
+                "warning_consent": warning_consent, "warning_count": warning_count,
                 "recovery_required": bool(connection["recovery_required"]),
                 "sync_pending": self.mailbox.checkpoint(db, connection_id) > int(connection["cursor"]), "jobs": jobs,
                 "assessments": self.worker.retention.summaries(db, connection_id)}

@@ -24,8 +24,10 @@ function App() {
   const [scan, setScan] = useState(false)
   const [process, setProcess] = useState(false)
   const [retain, setRetain] = useState(false)
+  const inboxRequest = useRef({offset: 0, foreground: false, background: null as AbortController | null})
   const warningRemoval = useRef({pending: false, revision: 0})
   const clearGmailWarnings = useCallback((pending: boolean) => {
+    inboxRequest.current.background?.abort()
     warningRemoval.current = {pending, revision: warningRemoval.current.revision + 1}
     setAlertData(withoutGmailWarnings)
   }, [])
@@ -34,19 +36,43 @@ function App() {
     if (!response.ok) throw new Error(response.status === 401 ? 'Invalid or expired local token.' : response.status === 403 ? 'Consent required.' : 'Request failed. Try again later.')
     return response.json()
   }, [token])
+  const readAlertPage = useCallback((offset: number, signal?: AbortSignal): Promise<Pick<AlertState, 'summary' | 'items'>> =>
+    request('/alerts/page?limit=10&offset=' + offset, 'GET', undefined, signal), [request])
+  const refreshGmailWarnings = useCallback(async (statusSignal: AbortSignal) => {
+    const inbox = inboxRequest.current
+    if (inbox.foreground || warningRemoval.current.pending) return false
+    const controller = new AbortController()
+    inbox.background = controller
+    const signal = AbortSignal.any([controller.signal, statusSignal, AbortSignal.timeout(4500)])
+    try {
+      const page = await readAlertPage(inbox.offset, signal)
+      if (signal.aborted) return false
+      setAlertData(current => current && {...current, ...page})
+      return true
+    } catch {
+      return false
+    } finally {
+      if (inbox.background === controller) inbox.background = null
+    }
+  }, [readAlertPage])
+  function setOperationLoading(active: boolean) {
+    inboxRequest.current.foreground = active
+    if (active) inboxRequest.current.background?.abort()
+    setLoading(active)
+  }
   async function refresh(offset=0) {
     const warningRevision = warningRemoval.current.revision
     const general = await request('/consent', 'GET')
     const current = await request('/simulation', 'GET')
-    const summary=await request('/alerts/summary','GET')
-    const items=await request('/alerts?limit=10&offset='+offset,'GET')
+    const page = await readAlertPage(offset)
     const preferences=await request('/alerts/preferences','GET')
-    const next = {summary,items,preferences,offset}
+    const next = {...page,preferences,offset}
     const warningsChanged = warningRemoval.current.pending || warningRevision !== warningRemoval.current.revision
+    inboxRequest.current.offset = offset
     setConsent(general.granted); setCoverage(current);setAlertData(warningsChanged ? withoutGmailWarnings(next) : next)
   }
   async function action(kind: 'grant' | 'revoke' | 'delete' | 'check') {
-    setLoading(true); setError(''); setResult(null)
+    setOperationLoading(true); setError(''); setResult(null)
     if (kind === 'revoke' || kind === 'delete') {
       setAlertData(null)
       setConsent(null)
@@ -56,10 +82,10 @@ function App() {
       else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setConsent(null); setMessage(''); setCoverage(null);setAlertData(null); setScan(false); setProcess(false); setRetain(false) }
       else { await request('/consent', 'PUT', { granted: kind === 'grant' }); if (kind === 'revoke') setMessage(''); await refresh() }
     } catch (e) { setError(kind === 'revoke' || kind === 'delete' ? 'Action not confirmed. Refresh server status before retrying.' : e instanceof Error ? e.message : 'Request failed'); setConsent(null); setCoverage(null);setAlertData(null) }
-    finally { setLoading(false) }
+    finally { setOperationLoading(false) }
   }
   async function simulate(kind: string, permission?: Permission) {
-    setLoading(true); setError(''); setCoverage(null);setAlertData(null); setResult(null)
+    setOperationLoading(true); setError(''); setCoverage(null);setAlertData(null); setResult(null)
     try {
       if (kind === 'connect') {
         const pending = await request('/simulation/authorize', 'POST', {scanning: scan, processing: process, retain})
@@ -71,22 +97,22 @@ function App() {
       else if (kind !== 'status') await request('/simulation/control', 'POST', {action: kind})
       await refresh()
     } catch { setConsent(null); setCoverage(null);setAlertData(null); setError('Action not confirmed. Refresh server status before retrying.') }
-    finally { setLoading(false) }
+    finally { setOperationLoading(false) }
   }
   async function alertAction(path:string,method:string,body?:object){
-    setLoading(true);setError('');setAlertData(null)
+    setOperationLoading(true);setError('');setAlertData(null)
     try{await request(path,method,body);await refresh()}
     catch{setAlertData(null);setCoverage(null);setConsent(null);setError('Alert action not confirmed. Refresh server status.')}
-    finally{setLoading(false)}
+    finally{setOperationLoading(false)}
   }
   async function alertPage(offset:number){
-    setLoading(true);setError('');setAlertData(null)
+    setOperationLoading(true);setError('');setAlertData(null)
     try{await refresh(offset)}catch{setCoverage(null);setConsent(null);setError('Alert page not confirmed. Refresh server status.')}
-    finally{setLoading(false)}
+    finally{setOperationLoading(false)}
   }
   const connected = coverage?.status === 'active' || coverage?.status === 'paused'
   return <main><h1>ScamSentry</h1><p>Local synthetic-message prototype. Never enter real private communications.</p>
-    <section aria-labelledby="account-heading"><h2 id="account-heading">Local account</h2><label htmlFor="token">Local access token</label><input id="token" type="password" autoComplete="off" disabled={loading} value={token} onChange={e => {setToken(e.target.value); setConsent(null); setResult(null); setCoverage(null);setAlertData(null); setMessage(''); setScan(false); setProcess(false); setRetain(false); setError('')}} />
+    <section aria-labelledby="account-heading"><h2 id="account-heading">Local account</h2><label htmlFor="token">Local access token</label><input id="token" type="password" autoComplete="off" disabled={loading} value={token} onChange={e => {inboxRequest.current.background?.abort(); setToken(e.target.value); setConsent(null); setResult(null); setCoverage(null);setAlertData(null); setMessage(''); setScan(false); setProcess(false); setRetain(false); setError('')}} />
     <p>Consent allows transient analysis of synthetic text only. Withdraw consent or delete your local account at any time.</p>
     <button disabled={!token || loading} onClick={() => simulate('status')}>Refresh server status</button>
     <button disabled={!token || loading} onClick={() => action('grant')}>Grant analysis consent</button>
@@ -95,7 +121,7 @@ function App() {
     <p role="status">{consent === true ? 'Analysis consent granted' : consent === false ? 'Analysis consent withdrawn' : 'Analysis consent not confirmed'}</p></section>
     <section aria-labelledby="analysis-heading"><h2 id="analysis-heading">Check a synthetic message</h2><label htmlFor="message">Synthetic message</label><textarea id="message" rows={7} maxLength={10000} disabled={loading} value={message} onChange={e => {setMessage(e.target.value); setResult(null)}} />
     <button disabled={consent !== true || !message.trim() || loading} onClick={() => action('check')}>Check message</button></section>
-    <GmailFixturePanel token={token} consent={consent === true} request={request} onWarningRemoval={clearGmailWarnings} />
+    <GmailFixturePanel token={token} consent={consent === true} request={request} onWarningRemoval={clearGmailWarnings} onWarningsChanged={refreshGmailWarnings} />
     <section aria-labelledby="mail-heading"><h2 id="mail-heading">Simulated Gmail coverage</h2><p>Fake mailbox only. No Google connection or actual email. Background processing runs locally.</p>
       <p role="status">{loading ? 'Checking server state…' : !coverage ? 'Mailbox permissions and coverage not confirmed. Refresh server status.' : 'Server-confirmed snapshot. Refresh to check for changes.'}</p>
       {coverage && <>

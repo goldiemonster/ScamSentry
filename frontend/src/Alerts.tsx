@@ -32,7 +32,7 @@ export function AlertsPanel({data,loading,enabled,act,changePage}:{data:AlertSta
       <button disabled={loading||(!enabled&&!data.summary.permission.granted)} onClick={()=>{setExpanded(null);setPrefs(null);act('/alerts/consent','PUT',{granted:!data.summary.permission.granted})}}>{data.summary.permission.granted?'Withdraw personal alerts':'Enable personal alerts'}</button>
       <button disabled={loading} onClick={()=>changePage(data.offset)}>Refresh personal alerts</button>
       {data.summary.effective && <>
-        <p>{data.summary.unread} unacknowledged warnings and review entries.</p>
+        <p role="status">{data.summary.unread} unacknowledged warnings and review entries.</p>
         {data.summary.legacy_effective && <>
           <p>Original simulator: {data.summary.pending} simulated prompts pending. {data.summary.prompts} delivered prompt groups.</p>
           {(data.summary.failures+data.summary.overflow+data.summary.expired)>0&&<p role="alert">Alert delivery degraded. Some prompts failed, expired or exceeded capacity. Check your mailbox independently.</p>}

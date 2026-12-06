@@ -5,6 +5,7 @@ type Snapshot = {
   connected: boolean
   retention: boolean
   warning_consent: boolean
+  warning_count: number
   recovery_required: boolean
   sync_pending: boolean
   jobs: Record<string, number>
@@ -17,7 +18,12 @@ const riskLabels: Record<string, string> = {
   high: 'High risk', medium: 'Medium risk', low: 'Low concern', unable: 'Unable to assess',
 }
 
-function GmailFixtureControls({request, onWarningRemoval}: {request: Request; onWarningRemoval: (pending: boolean) => void}) {
+type WarningCallbacks = {
+  onWarningRemoval: (pending: boolean) => void
+  onWarningsChanged: (signal: AbortSignal) => Promise<boolean>
+}
+
+function GmailFixtureControls({request, onWarningRemoval, onWarningsChanged}: WarningCallbacks & {request: Request}) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [scanning, setScanning] = useState(false)
   const [processing, setProcessing] = useState(false)
@@ -30,6 +36,7 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
   const statusRequest = useRef<AbortController | null>(null)
   const actionRequest = useRef<AbortController | null>(null)
   const removingWarnings = useRef(false)
+  const inboxState = useRef<string | null>(null)
 
   useEffect(() => () => {
     actionRequest.current?.abort()
@@ -51,9 +58,18 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
         if (controller.signal.aborted) return
         setSnapshot(next)
         setStatusFailed(false)
-        if (next.connected) timer = window.setTimeout(load, refreshInterval)
+        // Every new warning commits with an assessment. The count also catches expiry.
+        const state = next.warning_consent ? `${next.jobs.assessed ?? 0}:${next.warning_count}` : 'off'
+        if (state !== inboxState.current) {
+          if (!next.warning_consent) onWarningRemoval(false)
+          if (await onWarningsChanged(controller.signal) && !controller.signal.aborted) {
+            inboxState.current = state
+          }
+        }
+        if (!controller.signal.aborted && next.connected) timer = window.setTimeout(load, refreshInterval)
       } catch {
         if (!controller.signal.aborted) {
+          inboxState.current = null
           setSnapshot(null)
           setStatusFailed(true)
         }
@@ -67,7 +83,10 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
 
     function visibilityChanged() {
       stop()
-      if (document.hidden) setSnapshot(null)
+      if (document.hidden) {
+        inboxState.current = null
+        setSnapshot(null)
+      }
       else void load()
     }
 
@@ -77,7 +96,7 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
       stop()
       document.removeEventListener('visibilitychange', visibilityChanged)
     }
-  }, [request, busy, refresh])
+  }, [request, busy, refresh, onWarningRemoval, onWarningsChanged])
 
   async function change(path: string, method: string, body?: object, clear?: 'summaries' | 'warnings') {
     statusRequest.current?.abort()
@@ -87,6 +106,7 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
     setActionFailed(false)
     setNotice('')
     if (clear) {
+      inboxState.current = null
       removingWarnings.current = true
       onWarningRemoval(true)
       if (clear === 'summaries') setSnapshot(current => current && {...current, assessments: []})
@@ -177,12 +197,12 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
   </>
 }
 
-export function GmailFixturePanel({token, consent, request, onWarningRemoval}: {
-  token: string; consent: boolean; request: Request; onWarningRemoval: (pending: boolean) => void
+export function GmailFixturePanel({token, consent, request, onWarningRemoval, onWarningsChanged}: WarningCallbacks & {
+  token: string; consent: boolean; request: Request
 }) {
   return <section aria-labelledby="gmail-fixture-heading">
     <h2 id="gmail-fixture-heading">Gmail fixture mailbox</h2>
     <p>Built-in practice messages are processed locally.</p>
-    {consent ? <GmailFixtureControls key={token} request={request} onWarningRemoval={onWarningRemoval} /> : <p>Grant local analysis consent to use this mailbox.</p>}
+    {consent ? <GmailFixtureControls key={token} request={request} onWarningRemoval={onWarningRemoval} onWarningsChanged={onWarningsChanged} /> : <p>Grant local analysis consent to use this mailbox.</p>}
   </section>
 }

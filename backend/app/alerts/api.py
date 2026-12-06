@@ -50,6 +50,11 @@ def router(store,alerts,credentials,personal_inbox):
     def summary(authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
             return personal_inbox.summary(db,authenticate(db,authorization)["id"])
+    @api.get("/page")
+    def page(limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0,le=1000),authorization:str=Depends(credentials)):
+        with store.transaction(read_only=True) as db:
+            account = authenticate(db,authorization)["id"]
+            return {"summary": personal_inbox.summary(db,account), "items": personal_inbox.inbox(db,account,limit,offset)}
     @api.get("/consent")
     def permission(authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
