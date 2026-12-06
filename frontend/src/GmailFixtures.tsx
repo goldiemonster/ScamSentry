@@ -16,7 +16,7 @@ const riskLabels: Record<string, string> = {
   high: 'High risk', medium: 'Medium risk', low: 'Low concern', unable: 'Unable to assess',
 }
 
-function GmailFixtureControls({request}: {request: Request}) {
+function GmailFixtureControls({request, onWarningRemoval}: {request: Request; onWarningRemoval: (pending: boolean) => void}) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [scanning, setScanning] = useState(false)
   const [processing, setProcessing] = useState(false)
@@ -28,8 +28,12 @@ function GmailFixtureControls({request}: {request: Request}) {
   const [notice, setNotice] = useState('')
   const statusRequest = useRef<AbortController | null>(null)
   const actionRequest = useRef<AbortController | null>(null)
+  const removingWarnings = useRef(false)
 
-  useEffect(() => () => actionRequest.current?.abort(), [])
+  useEffect(() => () => {
+    actionRequest.current?.abort()
+    if (removingWarnings.current) onWarningRemoval(false)
+  }, [onWarningRemoval])
 
   useEffect(() => {
     if (busy) return
@@ -81,7 +85,11 @@ function GmailFixtureControls({request}: {request: Request}) {
     setBusy(true)
     setActionFailed(false)
     setNotice('')
-    if (clearSummaries) setSnapshot(current => current && {...current, assessments: []})
+    if (clearSummaries) {
+      removingWarnings.current = true
+      onWarningRemoval(true)
+      setSnapshot(current => current && {...current, assessments: []})
+    }
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
       await request(mailboxPath + path, method, body, signal)
@@ -97,7 +105,13 @@ function GmailFixtureControls({request}: {request: Request}) {
         setActionFailed(true)
       }
     } finally {
-      if (!controller.signal.aborted) setBusy(false)
+      if (!controller.signal.aborted) {
+        if (clearSummaries) {
+          removingWarnings.current = false
+          onWarningRemoval(false)
+        }
+        setBusy(false)
+      }
     }
   }
 
@@ -151,10 +165,12 @@ function GmailFixtureControls({request}: {request: Request}) {
   </>
 }
 
-export function GmailFixturePanel({token, consent, request}: {token: string; consent: boolean; request: Request}) {
+export function GmailFixturePanel({token, consent, request, onWarningRemoval}: {
+  token: string; consent: boolean; request: Request; onWarningRemoval: (pending: boolean) => void
+}) {
   return <section aria-labelledby="gmail-fixture-heading">
     <h2 id="gmail-fixture-heading">Gmail fixture mailbox</h2>
     <p>Built-in practice messages are processed locally.</p>
-    {consent ? <GmailFixtureControls key={token} request={request} /> : <p>Grant local analysis consent to use this mailbox.</p>}
+    {consent ? <GmailFixtureControls key={token} request={request} onWarningRemoval={onWarningRemoval} /> : <p>Grant local analysis consent to use this mailbox.</p>}
   </section>
 }

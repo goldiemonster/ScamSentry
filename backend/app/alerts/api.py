@@ -40,16 +40,16 @@ class Reminder(BaseModel):
     minutes: Literal[30,60,120]
 
 
-def router(store,alerts,credentials):
+def router(store,alerts,credentials,personal_inbox):
     api=APIRouter(prefix="/alerts")
     @api.get("")
     def inbox(limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0,le=1000),authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
-            return alerts.inbox(db,authenticate(db,authorization)["id"],limit,offset)
+            return personal_inbox.inbox(db,authenticate(db,authorization)["id"],limit,offset)
     @api.get("/summary")
     def summary(authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
-            return alerts.summary(db,authenticate(db,authorization)["id"])
+            return personal_inbox.summary(db,authenticate(db,authorization)["id"])
     @api.get("/consent")
     def permission(authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
@@ -70,11 +70,11 @@ def router(store,alerts,credentials):
     @api.get("/{identifier}")
     def details(identifier:str,authorization:str=Depends(credentials)):
         with store.transaction(read_only=True) as db:
-            return alerts.details(db,authenticate(db,authorization)["id"],identifier)
+            return personal_inbox.details(db,authenticate(db,authorization)["id"],identifier)
     @api.post("/{identifier}/acknowledge")
     def acknowledge(identifier:str,authorization:str=Depends(credentials)):
         with store.transaction() as db:
-            return alerts.acknowledge(db,authenticate(db,authorization)["id"],identifier)
+            return personal_inbox.acknowledge(db,authenticate(db,authorization)["id"],identifier)
     @api.post("/{identifier}/feedback")
     def feedback(identifier:str,body:Feedback,authorization:str=Depends(credentials)):
         with store.transaction() as db:

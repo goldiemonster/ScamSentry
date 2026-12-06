@@ -37,7 +37,7 @@ def test_local_gmail_warnings_need_an_independent_opt_in(tmp_path):
         ]
         assert "Send me money today" not in str(warnings)
         assert client.get(GMAIL + "/warnings", headers=other).json() == []
-        assert client.get("/alerts").json() == []
+        assert [item["source"] for item in client.get("/alerts").json()] == ["gmail_fixture", "gmail_fixture"]
 
         assert client.put(GMAIL + "/warning-consent", json={"granted": False}).status_code == 200
         assert client.get(GMAIL + "/warnings").json() == []

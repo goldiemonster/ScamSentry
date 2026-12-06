@@ -20,6 +20,7 @@ from app.providers.simulated import SimulatedProvider
 from app.providers.base import TemporaryFailure
 from app.alerts.service import Alerts
 from app.alerts.api import router as alert_router
+from app.alerts.inbox import PersonalInbox
 
 
 class Message(BaseModel):
@@ -121,7 +122,8 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
             raise unauthorized()
         return values[0]
 
-    app.include_router(alert_router(app.state.store,app.state.alerts,credentials))
+    personal_inbox = PersonalInbox(app.state.alerts, app.state.gmail_fixtures.worker.warnings)
+    app.include_router(alert_router(app.state.store,app.state.alerts,credentials,personal_inbox))
     app.include_router(gmail_fixture_router(app.state.gmail_fixtures, credentials, app.state.scheduler))
 
     @app.get("/health")

@@ -6,12 +6,17 @@ from sqlite3 import Connection
 
 from fastapi import HTTPException
 
-from app.alerts.policy import DISCLAIMER, GUIDANCE, VERSION
+from app.alerts.policy import DISCLAIMER, GUIDANCE, RECOVERY, VERSION
 
 from .gmail_retention import GmailAssessmentRetention, RiskSummary
 
 WARNING_CONSENT_POLICY = "gmail-fixture-warning-v1"
 WARNING_LIFETIME = 30 * 86400
+_VISIBLE_WARNINGS = """FROM gmail_fixture_warnings w JOIN gmail_assessment_summaries s
+                       ON s.connection_id = w.connection_id AND s.message_id = w.message_id
+                       WHERE w.connection_id = ? AND w.consent_generation = ?
+                       AND w.expires_at > ? AND s.expires_at > ?"""
+_WARNING_FIELDS = "w.id, w.priority, w.category, w.created_at, w.policy_version, w.acknowledged"
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,9 @@ class GmailFixtureWarnings:
                        FOREIGN KEY (connection_id, message_id) REFERENCES gmail_assessment_summaries(connection_id, message_id)
                        ON DELETE CASCADE)""")
             db.execute("CREATE INDEX IF NOT EXISTS gmail_fixture_warning_expiry ON gmail_fixture_warnings(expires_at)")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(gmail_fixture_warnings)")}
+            if "acknowledged" not in columns:
+                db.execute("ALTER TABLE gmail_fixture_warnings ADD COLUMN acknowledged REAL")
 
     def set_permission(self, account: str, granted: bool) -> None:
         with self.history.store.transaction() as db:
@@ -82,25 +90,59 @@ class GmailFixtureWarnings:
                    (secrets.token_hex(16), connection_id, summary.message_id, admission.generation,
                     priority, category, VERSION, now, now + WARNING_LIFETIME))
 
+    def _visible_scope(self, db: Connection, account: str):
+        connection = self.history.active_connection(db, account)
+        if connection is None:
+            return None
+        connection_id = connection["connection_id"]
+        grant = self.active_grant(db, connection_id)
+        if grant is None:
+            return None
+        now = self.history.clock()
+        return connection_id, grant.generation, now, now
+
+    def counts(self, db: Connection, account: str) -> tuple[bool, int, int]:
+        scope = self._visible_scope(db, account)
+        if scope is None:
+            return False, 0, 0
+        total, unread = db.execute(f"SELECT count(*), count(*) FILTER (WHERE w.acknowledged IS NULL) {_VISIBLE_WARNINGS}",
+                                   scope).fetchone()
+        return True, total, unread
+
+    def visible_rows(self, db: Connection, account: str, limit: int):
+        scope = self._visible_scope(db, account)
+        if scope is None:
+            return []
+        return db.execute(f"""SELECT {_WARNING_FIELDS} {_VISIBLE_WARNINGS}
+                          ORDER BY w.priority, w.created_at DESC, w.id LIMIT ?""", (*scope, limit)).fetchall()
+
+    def details(self, db: Connection, account: str, identifier: str):
+        scope = self._visible_scope(db, account)
+        if scope is None:
+            return None
+        return db.execute(f"SELECT {_WARNING_FIELDS} {_VISIBLE_WARNINGS} AND w.id = ?", (*scope, identifier)).fetchone()
+
+    def acknowledge(self, db: Connection, account: str, identifier: str):
+        if self.details(db, account, identifier) is None:
+            return None
+        db.execute("UPDATE gmail_fixture_warnings SET acknowledged = COALESCE(acknowledged, ?) WHERE id = ?",
+                   (self.history.clock(), identifier))
+        return self.details(db, account, identifier)
+
+    @staticmethod
+    def _guidance(row) -> dict:
+        title, guidance = GUIDANCE[row["category"]]
+        return {"title": title, "guidance": guidance, "disclaimer": DISCLAIMER}
+
+    def inbox_item(self, row) -> dict:
+        return {**self._guidance(row), "id": "gmail-" + row["id"], "source": "gmail_fixture",
+                "priority": row["priority"], "category": row["category"], "created": row["created_at"],
+                "acknowledged": row["acknowledged"], "policy_version": row["policy_version"], "recovery": RECOVERY,
+                "delivery_status": "manual", "feedback": None, "reminder_count": 0, "batch": None, "scheduled": None}
+
     def recent(self, account: str) -> list[dict]:
         with self.history.store.transaction(read_only=True) as db:
-            connection = self.history.active_connection(db, account)
-            if connection is None:
-                return []
-            connection_id = connection["connection_id"]
-            grant = self.active_grant(db, connection_id)
-            if grant is None:
-                return []
-            now = self.history.clock()
-            rows = db.execute("""SELECT w.id, w.priority, w.category, w.created_at, w.policy_version
-                                 FROM gmail_fixture_warnings w JOIN gmail_assessment_summaries s
-                                 ON s.connection_id = w.connection_id AND s.message_id = w.message_id
-                                 WHERE w.connection_id = ? AND w.consent_generation = ?
-                                 AND w.expires_at > ? AND s.expires_at > ?
-                                 ORDER BY w.priority, w.created_at DESC, w.id LIMIT 20""",
-                              (connection_id, grant.generation, now, now)).fetchall()
-            return [dict(row, title=GUIDANCE[row["category"]][0], guidance=GUIDANCE[row["category"]][1],
-                         disclaimer=DISCLAIMER) for row in rows]
+            return [dict(row, **self._guidance(row)) for row in self.visible_rows(db, account, 20)]
 
     def purge_expired(self, db: Connection, now: float) -> None:
         db.execute("DELETE FROM gmail_fixture_warnings WHERE expires_at <= ?", (now,))
