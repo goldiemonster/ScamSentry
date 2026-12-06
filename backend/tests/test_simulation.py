@@ -93,6 +93,114 @@ def test_inbox_activation_dedup_and_privacy(sim):
     assert c.post("/simulation/inject",json={"fixture":0,"text":"private"}).status_code==422
 
 
+def test_disconnect_finishes_while_mailbox_history_is_pending(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def delayed_history(*args):
+        references = history(*args)
+        entered.set()
+        assert release.wait(5)
+        return references
+
+    monkeypatch.setattr(ingestion.provider, "history", delayed_history)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(client.post, "/simulation/tick")
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+            connect(client)
+        finally:
+            release.set()
+        status = tick.result(timeout=5).json()
+    assert status["status"] == "active"
+    assert status["jobs"] == {}
+    assert status["processed"] == 0
+
+
+def test_overlapping_mailbox_reads_preserve_newer_progress(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def first_page_waits(*args):
+        references = history(*args)
+        if len(references) == 1:
+            entered.set()
+            assert release.wait(5)
+        return references
+
+    monkeypatch.setattr(ingestion.provider, "history", first_page_waits)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.synchronize, account)
+        try:
+            assert entered.wait(3)
+            newer = pool.submit(client.post, "/simulation/inject", json={"fixture": 1})
+            assert newer.result(timeout=3).status_code == 200
+            newer = pool.submit(client.post, "/simulation/tick")
+            assert newer.result(timeout=3).json()["processed"] == 2
+        finally:
+            release.set()
+        older.result(timeout=5)
+    status = client.get("/simulation").json()
+    assert status["jobs"] == {"done": 2}
+    assert status["coverage"] == "current"
+    assert ingestion.provider.fetch_count == 2
+
+
+def test_late_sync_failure_cannot_replace_a_successful_empty_sync(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def delayed_failure(*args):
+        if entered.is_set():
+            return history(*args)
+        entered.set()
+        assert release.wait(5)
+        raise TemporaryFailure()
+
+    monkeypatch.setattr(ingestion.provider, "history", delayed_failure)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.synchronize, account)
+        try:
+            assert entered.wait(3)
+            newer = pool.submit(ingestion.synchronize, account)
+            newer.result(timeout=3)
+        finally:
+            release.set()
+        older.result(timeout=5)
+    assert client.get("/simulation").json()["coverage"] == "current"
+
+
+def test_expired_reference_cannot_return_from_pending_history(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    history = ingestion.provider.history
+
+    def expire_after_read(*args):
+        references = history(*args)
+        clock.advance(service.DAY + 1)
+        ingestion.cleanup()
+        return references
+
+    with ingestion.store.transaction() as db:
+        db.execute("UPDATE accounts SET expires=? WHERE id=?", (clock() + 2 * service.DAY, account))
+    monkeypatch.setattr(ingestion.provider, "history", expire_after_read)
+    ingestion.synchronize(account)
+    status = client.get("/simulation").json()
+    assert status["jobs"] == {}
+    assert status["coverage"] == "gap"
+
+
 def test_account_isolation_and_state_binding(sim):
     c,s,a,clock=sim
     state=begin(c)

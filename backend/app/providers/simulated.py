@@ -27,11 +27,11 @@ class SimulatedProvider:
                 PRIMARY KEY(account,seq))""")
 
     @contextmanager
-    def transaction(self, db):
+    def transaction(self, db, *, read_only=False):
         if db is not None:
             yield db
         else:
-            with self.store.transaction() as conn:
+            with self.store.transaction(read_only=read_only) as conn:
                 yield conn
 
     def inject(self, account, fixture=0, inbox=True, db=None):
@@ -68,7 +68,7 @@ class SimulatedProvider:
 
     def recover(self, account, after, limit, db=None):
         self.check(account, "recover")
-        with self.transaction(db) as conn:
+        with self.transaction(db, read_only=True) as conn:
             return [Reference(r[0],r[1],bool(r[2])) for r in conn.execute(
                 "SELECT seq,received,inbox FROM sim_fixtures WHERE account=? AND seq>? ORDER BY seq LIMIT ?",
                 (account,after,limit))]

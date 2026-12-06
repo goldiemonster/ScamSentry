@@ -73,7 +73,8 @@ class Ingestion:
                 policy TEXT NOT NULL, recorded REAL NOT NULL, reason TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS sim_permission_events_account ON sim_permission_events(account,id)")
             for table, fields in (
-                ("sim_connections", {"last_sync":"REAL", "last_processed":"REAL", "failure_count":"INTEGER NOT NULL DEFAULT 0"}),
+                ("sim_connections", {"last_sync":"REAL", "last_processed":"REAL", "failure_count":"INTEGER NOT NULL DEFAULT 0",
+                                     "sync_revision":"INTEGER NOT NULL DEFAULT 0"}),
                 ("sim_results", {"engine_version":"TEXT", "policy_version":"TEXT", "assessment_status":"TEXT",
                                  "uncertainty_reason":"TEXT", "potential_harm":"TEXT"})):
                 present={r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -197,32 +198,57 @@ class Ingestion:
                        (floor,floor,self.clock(),account))
 
     def synchronize(self, account):
-        with self.store.transaction() as db:
-            c=self.active(db,account)
-            if not c:
+        with self.store.transaction(read_only=True) as db:
+            before = self.active(db, account)
+            if not before:
                 raise conflict()
+        # Provider reads and renewal can wait without blocking consent changes.
+        watch_until = before["watch_until"]
+        refs = None
+        history_expired = False
+        try:
+            if watch_until <= self.clock() + DAY:
+                self.provider.renew(account)
+                watch_until = self.clock() + 7 * DAY
             try:
-                if c["watch_until"]<=self.clock()+DAY:
-                    self.provider.renew(account)
-                    db.execute("UPDATE sim_connections SET watch_until=? WHERE account=?", (self.clock()+7*DAY,account))
-                gap=c["coverage"]=="gap"
-                try:
-                    refs=self.provider.history(account,c["cursor"],PAGE,db)
-                except HistoryExpired:
-                    refs=self.provider.recover(account,c["cursor"],PAGE,db)
-                    gap=True
-                cursor=c["cursor"]
+                refs = self.provider.history(account, before["cursor"], PAGE)
+            except HistoryExpired:
+                history_expired = True
+                refs = self.provider.recover(account, before["cursor"], PAGE)
+        except TemporaryFailure:
+            pass
+        except Revoked:
+            with self.store.transaction() as db:
+                current = self.active(db, account)
+                if current and current["generation"] == before["generation"]:
+                    self.stop(db, account, "revoked")
+            return
+
+        with self.store.transaction() as db:
+            current = self.active(db, account)
+            if (not current or current["generation"] != before["generation"]
+                    or current["sync_revision"] != before["sync_revision"]):
+                return
+
+            gap = current["coverage"] == "gap" or history_expired
+            cursor = current["cursor"]
+            last_sync = current["last_sync"]
+            coverage = "degraded"
+            if refs is not None:
+                last_sync = self.clock()
+                coverage = "catching_up" if len(refs) == PAGE else "current"
                 for ref in refs:
-                    cursor=max(cursor,ref.sequence)
-                    if ref.inbox and ref.sequence>c["floor"] and ref.received>=c["activated"]:
-                        db.execute("INSERT OR IGNORE INTO sim_jobs(account,generation,seq,received,status,due) VALUES(?,?,?,?,?,?)",
-                                   (account,c["generation"],ref.sequence,ref.received,"pending",self.clock()))
-                db.execute("UPDATE sim_connections SET cursor=?, coverage=?,last_sync=? WHERE account=?",
-                           (cursor,"gap" if gap else "catching_up" if len(refs)==PAGE else "current",self.clock(),account))
-            except TemporaryFailure:
-                db.execute("UPDATE sim_connections SET coverage=CASE WHEN coverage='gap' THEN 'gap' ELSE 'degraded' END WHERE account=?", (account,))
-            except Revoked:
-                self.stop(db,account,"revoked")
+                    cursor = max(cursor, ref.sequence)
+                    if not ref.inbox or ref.sequence <= current["floor"] or ref.received < current["activated"]:
+                        continue
+                    if ref.received <= last_sync - DAY:
+                        gap = True
+                        continue
+                    db.execute("INSERT OR IGNORE INTO sim_jobs(account,generation,seq,received,status,due) VALUES(?,?,?,?,?,?)",
+                               (account, current["generation"], ref.sequence, ref.received, "pending", last_sync))
+            db.execute("""UPDATE sim_connections SET cursor=?, coverage=?, last_sync=?, watch_until=?,
+                       sync_revision=sync_revision+1 WHERE account=?""",
+                       (cursor, "gap" if gap else coverage, last_sync, watch_until, account))
 
     def work(self, account):
         with self.store.transaction() as db:
