@@ -114,9 +114,9 @@ def test_repeated_page_token_stops_within_the_batch():
     assert len(fetch.requests) == 1
 
 
-@pytest.mark.parametrize(("scan", "page_budget"), [(HistoryScan("abc"), 1), (HistoryScan("80", ""), 1), (HistoryScan("80"), 0)])
-def test_invalid_scan_parameters_do_not_reach_the_transport(scan, page_budget):
+@pytest.mark.parametrize(("cursor", "page_token", "page_budget"), [("abc", None, 1), ("80", "", 1), ("80", None, 0)])
+def test_invalid_scan_parameters_do_not_reach_the_transport(cursor, page_token, page_budget):
     fetch = ScriptedHistory()
     with pytest.raises(ValueError):
-        read_history_batch(fetch, scan, page_budget=page_budget)
+        read_history_batch(fetch, HistoryScan(cursor, page_token), page_budget=page_budget)
     assert fetch.requests == []

@@ -30,6 +30,12 @@ class HistoryScan:
     start_cursor: str
     page_token: str | None = None
 
+    def __post_init__(self):
+        if not isinstance(self.start_cursor, str) or not re.fullmatch(HISTORY_ID_PATTERN, self.start_cursor):
+            raise ValueError("A decimal Gmail history cursor is required")
+        if self.page_token is not None and (not isinstance(self.page_token, str) or not self.page_token):
+            raise ValueError("A continuation page token must be nonempty text")
+
 
 @dataclass(frozen=True)
 class HistoryBatch:
@@ -92,10 +98,6 @@ def read_history_batch(fetch: FetchHistory, scan: HistoryScan, *, page_budget: i
     The caller makes candidates durable before saving progress and rechecks current
     message eligibility before fetching content. An exception returns no progress.
     """
-    if not isinstance(scan.start_cursor, str) or not re.fullmatch(HISTORY_ID_PATTERN, scan.start_cursor):
-        raise ValueError("A decimal Gmail history cursor is required")
-    if scan.page_token is not None and (not isinstance(scan.page_token, str) or not scan.page_token):
-        raise ValueError("A continuation page token must be nonempty text")
     if type(page_budget) is not int or page_budget < 1:
         raise ValueError("The page budget must be a positive integer")
 
