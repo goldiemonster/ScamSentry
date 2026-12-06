@@ -46,7 +46,7 @@ The fixture endpoints require the local bearer token. Grant general analysis con
 | `GET /simulation/gmail` | Read the connection state, pending sync indicator, job totals, and retained summaries. |
 | `DELETE /simulation/gmail` | Remove the fixture connection and its data. |
 
-The existing React interface still shows the original simulator. The Gmail-shaped path is available through the local API, and alert delivery is separate work.
+In the React app, grant analysis consent and open **Gmail fixture mailbox**. Approve Inbox scanning and local analysis, connect the mailbox, and select a practice message. The panel refreshes processing status while the connected mailbox is visible. Summary retention has a separate control and starts off. Withdrawing it immediately clears the visible summaries and checks the server for confirmation. The original simulator remains available through **Simulated Gmail coverage**. The Gmail fixture path's personal alert integration remains separate work.
 
 Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
 

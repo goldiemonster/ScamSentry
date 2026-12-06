@@ -1,7 +1,8 @@
-import React, { useState } from 'react'
+import React, { useCallback, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
 import { AlertsPanel, type AlertState } from './Alerts'
+import { GmailFixturePanel } from './GmailFixtures'
 
 type Finding = { reason: string; points: number }
 type Result = { risk_level: string; findings: Finding[]; recommendation: string; disclaimer: string }
@@ -23,11 +24,11 @@ function App() {
   const [scan, setScan] = useState(false)
   const [process, setProcess] = useState(false)
   const [retain, setRetain] = useState(false)
-  async function request(path: string, method: string, body?: object) {
-    const response = await fetch('/api' + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal: AbortSignal.timeout(15000) })
+  const request = useCallback(async (path: string, method: string, body?: object, signal = AbortSignal.timeout(15000)) => {
+    const response = await fetch('/api' + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal })
     if (!response.ok) throw new Error(response.status === 401 ? 'Invalid or expired local token.' : response.status === 403 ? 'Consent required.' : 'Request failed. Try again later.')
     return response.json()
-  }
+  }, [token])
   async function refresh(offset=0) {
     const general = await request('/consent', 'GET')
     const current = await request('/simulation', 'GET')
@@ -38,7 +39,10 @@ function App() {
   }
   async function action(kind: 'grant' | 'revoke' | 'delete' | 'check') {
     setLoading(true); setError(''); setResult(null)
-    if(kind==='revoke'||kind==='delete')setAlertData(null)
+    if (kind === 'revoke' || kind === 'delete') {
+      setAlertData(null)
+      setConsent(null)
+    }
     try {
       if (kind === 'check') setResult(await request('/analyze', 'POST', { text: message }))
       else if (kind === 'delete') { await request('/account', 'DELETE'); setToken(''); setConsent(null); setMessage(''); setCoverage(null);setAlertData(null); setScan(false); setProcess(false); setRetain(false) }
@@ -83,6 +87,7 @@ function App() {
     <p role="status">{consent === true ? 'Analysis consent granted' : consent === false ? 'Analysis consent withdrawn' : 'Analysis consent not confirmed'}</p></section>
     <section aria-labelledby="analysis-heading"><h2 id="analysis-heading">Check a synthetic message</h2><label htmlFor="message">Synthetic message</label><textarea id="message" rows={7} maxLength={10000} disabled={loading} value={message} onChange={e => {setMessage(e.target.value); setResult(null)}} />
     <button disabled={consent !== true || !message.trim() || loading} onClick={() => action('check')}>Check message</button></section>
+    <GmailFixturePanel token={token} consent={consent === true} request={request} />
     <section aria-labelledby="mail-heading"><h2 id="mail-heading">Simulated Gmail coverage</h2><p>Fake mailbox only. No Google connection or actual email. Background processing runs locally.</p>
       <p role="status">{loading ? 'Checking server state…' : !coverage ? 'Mailbox permissions and coverage not confirmed. Refresh server status.' : 'Server-confirmed snapshot. Refresh to check for changes.'}</p>
       {coverage && <>

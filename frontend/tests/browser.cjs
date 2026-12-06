@@ -18,15 +18,89 @@ async function wait(url){
   for(let i=0;i<100;i++){try{if((await fetch(url)).ok)return}catch{} await sleep(200)}
   throw Error('Local test service unavailable')
 }
+
+async function pressUsingKeyboard(page, control) {
+  await control.waitFor()
+  for (let step = 0; step < 100; step++) {
+    if (await control.evaluate(element => element === document.activeElement)) {
+      await page.keyboard.press('Space')
+      return
+    }
+    await page.keyboard.press('Tab')
+  }
+  throw new Error('Gmail fixture control was not reachable by keyboard')
+}
+
+async function runGmailFixtureFlow(page) {
+  const panel = page.getByRole('region', {name: 'Gmail fixture mailbox', exact: true})
+  const connect = panel.getByRole('button', {name: 'Connect Gmail fixture mailbox', exact: true})
+  await connect.waitFor()
+  assert(await connect.isDisabled())
+  await pressUsingKeyboard(page, panel.getByRole('checkbox', {name: 'Allow fixture Inbox scanning'}))
+  assert(await connect.isDisabled())
+  await pressUsingKeyboard(page, panel.getByRole('checkbox', {name: 'Allow local fixture analysis'}))
+  await pressUsingKeyboard(page, connect)
+  await panel.getByText('Summary retention is off.', {exact: true}).waitFor()
+
+  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Enable Gmail summary retention'}))
+  await panel.getByText('Summary retention is on.', {exact: true}).waitFor()
+  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
+  await panel.getByText(/1 assessed\./).waitFor()
+  const summary = panel.getByRole('listitem').filter({hasText: 'Practice message 1'})
+  await summary.getByText('High risk', {exact: true}).waitFor()
+
+  for (const width of [320, 390, 1280]) {
+    await page.setViewportSize({width, height: 844})
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  }
+  await page.setViewportSize({width: 390, height: 844})
+  const violations = await page.evaluate(async () => {
+    const report = await axe.run('section[aria-labelledby="gmail-fixture-heading"]', {runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa']}})
+    return report.violations.filter(item => ['serious', 'critical'].includes(item.impact)).map(item => item.id)
+  })
+  assert.deepEqual(violations, [])
+
+  const refresh = panel.getByRole('button', {name: 'Refresh Gmail fixture status'})
+  const fail = route => route.fulfill({status: 503, body: '{}'})
+  await page.route('**/api/simulation/gmail', fail)
+  await pressUsingKeyboard(page, refresh)
+  await panel.getByText('Gmail fixture status unavailable.', {exact: true}).waitFor()
+  await summary.waitFor({state: 'detached'})
+  await page.unroute('**/api/simulation/gmail', fail)
+  await pressUsingKeyboard(page, refresh)
+  await summary.waitFor()
+
+  const confirmedWithdrawal = page.waitForResponse(async response => {
+    if (!response.url().endsWith('/api/simulation/gmail') || response.request().method() !== 'GET' || !response.ok()) return false
+    return (await response.json()).retention === false
+  })
+  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Withdraw Gmail summary retention'}))
+  await panel.getByText('Summary retention is off.', {exact: true}).waitFor()
+  await panel.getByText('No saved Gmail assessments.', {exact: true}).waitFor()
+  assert.deepEqual((await (await confirmedWithdrawal).json()).assessments, [])
+  await panel.getByLabel('Practice message').selectOption('1')
+  const selectedFixture = page.waitForRequest(request => request.url().endsWith('/api/simulation/gmail/inject'))
+  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Add Gmail practice message'}))
+  assert.equal((await selectedFixture).postDataJSON().fixture, 1)
+  await panel.getByText(/2 assessed\./).waitFor()
+  assert.equal(await summary.count(), 0)
+  await pressUsingKeyboard(page, panel.getByRole('button', {name: 'Disconnect Gmail fixture mailbox'}))
+  await panel.getByText('Gmail fixture mailbox disconnected.', {exact: true}).waitFor()
+  console.log('GMAIL_FIXTURE_BROWSER keyboard controls, background assessment, failed-status clearing, retention withdrawal, and disconnect passed')
+}
+
 async function run(){
   let browser
   try{
     const token=execFileSync(py,['-m','app.security'],{cwd:path.join(root,'backend'),env,encoding:'utf8'}).trim()
-    children.push(spawn(py,['-m','uvicorn','app.main:app','--host','127.0.0.1','--port','8000','--no-access-log','--no-proxy-headers'],{cwd:path.join(root,'backend'),env,stdio:'ignore'}))
+    // Run both UI flows on the same loopback client without exhausting its shared request window.
+    children.push(spawn(py,['-c','from app.main import create_app; import uvicorn; uvicorn.run(create_app(rate=1000, scheduler_interval=1.0), host="127.0.0.1", port=8000, access_log=False, proxy_headers=False)'],{cwd:path.join(root,'backend'),env,stdio:'ignore'}))
     children.push(spawn('node',['node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5173','--strictPort'],{cwd:path.join(root,'frontend'),stdio:'ignore'}))
     await wait('http://127.0.0.1:8000/ready'); await wait('http://127.0.0.1:5173')
     browser=await chromium.launch({headless:true})
     const page=await browser.newPage({viewport:{width:390,height:844}})
+    const pageErrors=[]
+    page.on('pageerror', error => pageErrors.push(error.message))
     await page.route('**/*',route=>{const u=new URL(route.request().url()); return ['127.0.0.1','localhost'].includes(u.hostname)?route.continue():route.abort()})
     await page.goto('http://127.0.0.1:5173')
     await page.keyboard.press('Tab')
@@ -67,11 +141,13 @@ async function run(){
     await page.getByRole('button',{name:'Withdraw inbox scanning'}).click()
     await page.getByText(/Connection: revoked/).waitFor()
     assert.equal(await page.getByRole('button',{name:'Add synthetic fixture'}).isDisabled(),true)
+    await runGmailFixtureFlow(page)
     await page.route('**/api/simulation',route=>route.fulfill({status:503,body:'{}'}))
     await page.getByRole('button',{name:'Refresh server status'}).click()
     await page.getByText('Mailbox permissions and coverage not confirmed. Refresh server status.',{exact:true}).waitFor()
     assert.equal(await page.getByText('Current server permissions',{exact:true}).count(),0)
     await page.getByText('Alert permissions and inbox not confirmed. Refresh server status.',{exact:true}).waitFor()
+    assert.deepEqual(pageErrors,[])
     console.log('PHASE4A_BROWSER alert consent, review, acknowledgement, preferences, retention purge, 320/390px; serious/critical axe violations=0')
     console.log('PHASE3A5_BROWSER consent lifecycle, failure state, keyboard, mobile layout; serious/critical axe violations=0')
   } finally {
