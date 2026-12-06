@@ -19,12 +19,15 @@ def test_local_gmail_warnings_need_an_independent_opt_in(tmp_path):
     cycle = app.state.gmail_fixtures.cycle
     with TestClient(app, headers=headers) as client:
         authorize(client)
+        assert client.get(GMAIL).json()["warning_consent"] is False
         assert client.put(GMAIL + "/warning-consent", json={"granted": True}).status_code == 403
         assert client.put(GMAIL + "/retention", json={"granted": True}).status_code == 200
         assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
         cycle()
         assert client.get(GMAIL + "/warnings").json() == []
         assert client.put(GMAIL + "/warning-consent", json={"granted": True}).status_code == 200
+        assert client.get(GMAIL).json()["warning_consent"] is True
+        assert client.get(GMAIL, headers=other).json()["warning_consent"] is False
         assert client.get(GMAIL + "/warnings").json() == []
 
         assert client.post(GMAIL + "/inject", json={"fixture": 1}).status_code == 200
@@ -40,6 +43,7 @@ def test_local_gmail_warnings_need_an_independent_opt_in(tmp_path):
         assert [item["source"] for item in client.get("/alerts").json()] == ["gmail_fixture", "gmail_fixture"]
 
         assert client.put(GMAIL + "/warning-consent", json={"granted": False}).status_code == 200
+        assert client.get(GMAIL).json()["warning_consent"] is False
         assert client.get(GMAIL + "/warnings").json() == []
         assert len(client.get(GMAIL).json()["assessments"]) == 3
 
@@ -122,6 +126,7 @@ def test_withdrawing_retention_deletes_gmail_warnings_and_requires_new_warning_c
         with app.state.store.transaction(read_only=True) as db:
             assert db.execute("SELECT count(*) FROM gmail_fixture_warnings").fetchone()[0] == 0
         assert client.put(GMAIL + "/retention", json={"granted": True}).status_code == 200
+        assert client.get(GMAIL).json()["warning_consent"] is False
         assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
         app.state.gmail_fixtures.cycle()
         assert client.get(GMAIL + "/warnings").json() == []

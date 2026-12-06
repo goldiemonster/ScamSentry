@@ -43,7 +43,7 @@ The fixture endpoints require the local bearer token. Grant general analysis con
 | `POST /simulation/gmail/connect` with `{"scanning": true, "processing": true}` | Open a fixture connection. Retention starts off. |
 | `PUT /simulation/gmail/retention` with `{"granted": true}` or `{"granted": false}` | Change summary retention for the authenticated fixture connection. |
 | `POST /simulation/gmail/inject` with `{"fixture": 0}` | Add one of the fixed fixture samples by its number, from 0 through 2. Set `inbox` to `false` to simulate a fixture outside the Inbox. |
-| `GET /simulation/gmail` | Read the connection state, pending sync indicator, job totals, and retained summaries. |
+| `GET /simulation/gmail` | Read the connection state, effective warning consent, pending sync indicator, job totals, and retained summaries. |
 | `DELETE /simulation/gmail` | Remove the fixture connection and its data. |
 | `PUT /simulation/gmail/warning-consent` with `{"granted": true}` or `{"granted": false}` | Change local Gmail fixture warning consent. Opt-in requires active summary retention. |
 | `GET /simulation/gmail/warnings` | Read authorized fixture warnings for the current connection. |
@@ -54,7 +54,7 @@ In the React app, grant analysis consent and open **Gmail fixture mailbox**. App
 
 Warning consent starts off on each fixture connection and uses the Gmail summary retention grant for that connection. The worker captures both grants when it claims a message. It saves a warning only for a message received after both grants and only if they remain current when it commits the assessment. It uses the existing personal-alert policy for priority, category, and static guidance. The warning and its retained assessment commit together. Warning withdrawal removes warnings, while retention withdrawal removes both the summaries and their warnings. Regranting retention requires a fresh warning opt-in.
 
-In **Personal alerts**, select **Refresh personal alerts** to see current items from the original simulator and the Gmail fixture mailbox. Gmail items are labeled as inbox-only and support review and acknowledgment. The inbox includes Gmail items only while their source grants remain current. Acknowledgment updates the warning in place. Withdrawing Gmail retention or disconnecting the Gmail fixture mailbox in React also clears its displayed warnings immediately. Gmail warning consent is currently set through `PUT /simulation/gmail/warning-consent`. Reminders, feedback, and simulated prompts are available for the original simulator's items.
+In **Gmail fixture mailbox**, turn on summary retention, then select **Enable Gmail fixture warnings**. Add a practice message and use **Refresh personal alerts** to see current inbox items from both sources. Gmail items are labeled as inbox-only and support review and acknowledgment. Withdrawing Gmail fixture warnings clears them from the inbox and keeps the saved assessments. Withdrawing Gmail summary retention or disconnecting the mailbox clears both. Reminders, feedback, and simulated prompts are available for the original simulator's items.
 
 Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
 

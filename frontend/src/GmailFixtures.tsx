@@ -4,6 +4,7 @@ type Request = (path: string, method: string, body?: object, signal?: AbortSigna
 type Snapshot = {
   connected: boolean
   retention: boolean
+  warning_consent: boolean
   recovery_required: boolean
   sync_pending: boolean
   jobs: Record<string, number>
@@ -78,17 +79,17 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
     }
   }, [request, busy, refresh])
 
-  async function change(path: string, method: string, body?: object, clearSummaries = false) {
+  async function change(path: string, method: string, body?: object, clear?: 'summaries' | 'warnings') {
     statusRequest.current?.abort()
     const controller = new AbortController()
     actionRequest.current = controller
     setBusy(true)
     setActionFailed(false)
     setNotice('')
-    if (clearSummaries) {
+    if (clear) {
       removingWarnings.current = true
       onWarningRemoval(true)
-      setSnapshot(current => current && {...current, assessments: []})
+      if (clear === 'summaries') setSnapshot(current => current && {...current, assessments: []})
     }
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
@@ -106,7 +107,7 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
       }
     } finally {
       if (!controller.signal.aborted) {
-        if (clearSummaries) {
+        if (clear) {
           removingWarnings.current = false
           onWarningRemoval(false)
         }
@@ -148,14 +149,25 @@ function GmailFixtureControls({request, onWarningRemoval}: {request: Request; on
 
       <h3>Saved assessments</h3>
       <p role="status">Summary retention is {snapshot.retention ? 'on' : 'off'}.</p>
-      <p>Saving applies to new practice messages. Turning it off deletes saved summaries.</p>
-      <button disabled={busy} onClick={() => void change('/retention', 'PUT', {granted: !snapshot.retention}, snapshot.retention)}>
+      <p>Saving applies to new practice messages. Turning it off deletes saved summaries and their warnings.</p>
+      <button disabled={busy} onClick={() => void change('/retention', 'PUT', {granted: !snapshot.retention}, snapshot.retention ? 'summaries' : undefined)}>
         {snapshot.retention ? 'Withdraw Gmail summary retention' : 'Enable Gmail summary retention'}
       </button>
       {snapshot.retention && snapshot.assessments.length ? <ul>{snapshot.assessments.map(assessment => <li key={assessment.message_id}>
         <strong>{riskLabels[assessment.risk_level] ?? 'Assessment available'}</strong> · {assessment.message_id.replace(/^fixture-(\d+)$/, 'Practice message $1')}
       </li>)}</ul> : <p>No saved Gmail assessments.</p>}
-      <button disabled={busy} onClick={() => void change('', 'DELETE', undefined, true)}>Disconnect Gmail fixture mailbox</button>
+
+      <h3>Gmail fixture warnings</h3>
+      <p role="status">Gmail fixture warnings are {snapshot.warning_consent ? 'on' : 'off'}.</p>
+      <p id="gmail-warning-consent-help">
+        Warnings for new practice messages appear in Personal alerts. Withdrawing warnings deletes them and keeps saved assessments.
+        {!snapshot.retention && ' Enable Gmail summary retention first.'}
+      </p>
+      <button disabled={busy || !snapshot.retention} aria-describedby="gmail-warning-consent-help"
+        onClick={() => void change('/warning-consent', 'PUT', {granted: !snapshot.warning_consent}, snapshot.warning_consent ? 'warnings' : undefined)}>
+        {snapshot.warning_consent ? 'Withdraw Gmail fixture warnings' : 'Enable Gmail fixture warnings'}
+      </button>
+      <div><button disabled={busy} onClick={() => void change('', 'DELETE', undefined, 'summaries')}>Disconnect Gmail fixture mailbox</button></div>
     </> : <fieldset disabled={busy}>
       <legend>Mailbox permissions</legend>
       <label><input type="checkbox" checked={scanning} onChange={event => setScanning(event.target.checked)} />Allow fixture Inbox scanning</label>
