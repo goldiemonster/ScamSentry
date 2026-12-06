@@ -12,6 +12,7 @@ from app.providers.gmail_history import HistoryScan, InvalidHistoryResponse, rea
 from app.security import CONSENT_VERSION, Store, digest
 
 FetchConnectionHistory = Callable[[str, dict[str, str | int]], tuple[int, object]]
+ReadLocalCheckpoint = Callable[[sqlite3.Connection, str], int]
 
 
 class SyncStatus(StrEnum):
@@ -34,7 +35,11 @@ class GmailHistorySync:
                        cursor TEXT NOT NULL,
                        page_token TEXT,
                        revision INTEGER NOT NULL DEFAULT 0,
-                       recovery_required INTEGER NOT NULL DEFAULT 0 CHECK(recovery_required IN (0, 1)))""")
+                       recovery_required INTEGER NOT NULL DEFAULT 0 CHECK(recovery_required IN (0, 1)),
+                       recovered_revision INTEGER)""")
+            connection_columns = {row["name"] for row in db.execute("PRAGMA table_info(gmail_history_connections)")}
+            if "recovered_revision" not in connection_columns:
+                db.execute("ALTER TABLE gmail_history_connections ADD COLUMN recovered_revision INTEGER")
             db.execute("""CREATE TABLE IF NOT EXISTS gmail_history_candidates (
                        connection_id TEXT NOT NULL REFERENCES gmail_history_connections(connection_id) ON DELETE CASCADE,
                        message_id TEXT NOT NULL,
@@ -83,6 +88,32 @@ class GmailHistorySync:
         return db.execute("""SELECT c.* FROM gmail_history_connections c JOIN accounts a ON a.id = c.account
                           WHERE c.account = ? AND a.expires > ? AND a.consent = 1 AND a.consent_version = ?""",
                           (account, self.clock(), CONSENT_VERSION)).fetchone()
+
+    @staticmethod
+    def recovery_ticket(connection_id: str, revision: int) -> str:
+        return digest(f"gmail-fixture-recovery:{connection_id}:{revision}")
+
+    def recover(self, account: str, ticket: str, read_checkpoint: ReadLocalCheckpoint) -> bool:
+        """Use the current local checkpoint while holding the same write transaction as consent."""
+        with self.store.transaction() as db:
+            connection = self.active_connection(db, account)
+            if connection is None:
+                return False
+            connection_id = connection["connection_id"]
+            required = connection["recovery_required"]
+            revision = connection["revision"] if required else connection["recovered_revision"]
+            if revision is None or ticket != self.recovery_ticket(connection_id, revision):
+                return False
+            if not required:
+                return True
+
+            newest = read_checkpoint(db, connection_id)
+            if newest < int(connection["cursor"]):
+                return False
+            db.execute("""UPDATE gmail_history_connections
+                       SET cursor = ?, recovery_required = 0, recovered_revision = revision, revision = revision + 1
+                       WHERE connection_id = ?""", (str(newest), connection_id))
+            return True
 
     def sync(self, account: str, fetch: FetchConnectionHistory) -> SyncStatus:
         """Fetch and apply one history page for the current connection."""

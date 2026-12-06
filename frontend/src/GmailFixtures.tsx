@@ -7,6 +7,8 @@ type Snapshot = {
   warning_consent: boolean
   warning_count: number
   recovery_required: boolean
+  recovery_ticket: string | null
+  coverage_gap: boolean
   sync_pending: boolean
   jobs: Record<string, number>
   assessments: { message_id: string; risk_level: string }[]
@@ -156,8 +158,15 @@ function GmailFixtureControls({request, onWarningRemoval, onWarningsChanged}: Wa
     {snapshot && (snapshot.connected ? <>
       <h3>Processing</h3>
       <p role="status">{waiting} queued or in progress. {jobs.assessed ?? 0} assessed. {jobs.skipped ?? 0} skipped. {jobs.failed ?? 0} failed.</p>
-      {snapshot.sync_pending && <p>Inbox changes are waiting to be synchronized.</p>}
-      {snapshot.recovery_required && <p role="alert">Inbox synchronization needs recovery.</p>}
+      {snapshot.sync_pending && !snapshot.recovery_required && <p>Inbox changes are waiting to be synchronized.</p>}
+      {snapshot.recovery_ticket ? <>
+        <p role="alert">The Gmail fixture checkpoint expired. Scanning for new practice messages is paused.</p>
+        <p id="gmail-recovery-help">Resume at the newest practice message. Messages missed during the gap will be skipped. Saved assessments stay available.</p>
+        <button disabled={busy} aria-describedby="gmail-recovery-help"
+          onClick={() => void change('/recover', 'POST', {ticket: snapshot.recovery_ticket})}>
+          Resume Gmail fixture scanning
+        </button>
+      </> : snapshot.coverage_gap && <p role="status">Gmail fixture coverage gap. Some practice messages may have gone unchecked before scanning resumed.</p>}
       <label htmlFor="gmail-fixture-choice">Practice message</label>
       <select id="gmail-fixture-choice" disabled={busy} value={fixture} onChange={event => setFixture(Number(event.target.value))}>
         <option value={0}>Family member asks for money</option>

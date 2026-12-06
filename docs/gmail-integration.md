@@ -43,7 +43,8 @@ The fixture endpoints require the local bearer token. Grant general analysis con
 | `POST /simulation/gmail/connect` with `{"scanning": true, "processing": true}` | Open a fixture connection. Retention starts off. |
 | `PUT /simulation/gmail/retention` with `{"granted": true}` or `{"granted": false}` | Change summary retention for the authenticated fixture connection. |
 | `POST /simulation/gmail/inject` with `{"fixture": 0}` | Add one of the fixed fixture samples by its number, from 0 through 2. Set `inbox` to `false` to simulate a fixture outside the Inbox. |
-| `GET /simulation/gmail` | Read the connection state, effective warning consent, warning count, pending sync indicator, job totals, and retained summaries. |
+| `GET /simulation/gmail` | Read connection and coverage state, warning consent and count, job totals, retained summaries, and the recovery ticket when scanning is paused. |
+| `POST /simulation/gmail/recover` with `{"ticket": "<current recovery ticket>"}` | Resume scanning at the newest fixture. Repeating a completed recovery does not move the checkpoint again. |
 | `DELETE /simulation/gmail` | Remove the fixture connection and its data. |
 | `PUT /simulation/gmail/warning-consent` with `{"granted": true}` or `{"granted": false}` | Change local Gmail fixture warning consent. Opt-in requires active summary retention. |
 | `GET /simulation/gmail/warnings` | Read authorized fixture warnings for the current connection. |
@@ -56,7 +57,11 @@ Warning consent starts off on each fixture connection and uses the Gmail summary
 
 In **Gmail fixture mailbox**, turn on summary retention, then select **Enable Gmail fixture warnings**. After a practice message is assessed, **Personal alerts** updates on the next mailbox status check while the app tab is visible. The inbox stays on its current page, and **Refresh personal alerts** is available for an immediate check. Gmail items are labeled as inbox-only and support review and acknowledgment. Withdrawing Gmail fixture warnings clears them from the inbox and keeps the saved assessments. Withdrawing Gmail summary retention or disconnecting the mailbox clears both. Reminders, feedback, and simulated prompts are available for the original simulator's items.
 
-Expired cursors still need a separately bounded recovery that avoids importing mail from before activation. [Gmail synchronization guide](https://developers.google.com/workspace/gmail/api/guides/sync)
+### Recovering the Gmail fixture scanner
+
+The local fixture history window is 200 events. If more than 200 events arrive after the last committed checkpoint, the scanner pauses and reports a coverage gap. **Resume Gmail fixture scanning** starts at the newest fixture. It skips the missed messages and keeps saved assessments, warnings, and work already queued by a completed scan. The coverage gap stays visible on that connection after scanning resumes.
+
+The server checks the active account, connection and recovery ticket in the same SQLite transaction that reads and saves the new checkpoint. A ticket becomes stale when a new connection opens or another checkpoint expires. New fixtures remain subject to the original activation time and the existing retention and warning grants.
 
 | Live Gmail design item | Proposed behavior for a separately authorized increment |
 | --- | --- |

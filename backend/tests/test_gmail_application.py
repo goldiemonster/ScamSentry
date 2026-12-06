@@ -1,4 +1,6 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -90,6 +92,92 @@ def test_fixture_paging_uses_a_stable_upper_bound(tmp_path):
         _, subsequent = provider.history_page(connection, {**params, "startHistoryId": "3"})
         assert subsequent["historyId"] == "4"
         assert subsequent["history"][0]["messagesAdded"][0]["message"]["id"] == "fixture-4"
+
+
+def test_expired_fixture_history_resumes_at_a_fresh_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.ingestion.gmail_fixture.HISTORY_WINDOW", 2)
+    app = create_app(tmp_path / "scamsentry.sqlite3")
+    service = app.state.gmail_fixtures
+    other = {"Authorization": "Bearer " + app.state.store.provision()}
+    with TestClient(app, headers={"Authorization": "Bearer " + app.state.store.provision()}) as client:
+        authorize(client)
+        assert client.put(GMAIL + "/retention", json={"granted": True}).status_code == 200
+        assert client.put(GMAIL + "/warning-consent", json={"granted": True}).status_code == 200
+        assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
+        service.cycle()
+        original_warnings = client.get(GMAIL + "/warnings").json()
+        assert len(original_warnings) == 1
+
+        for _ in range(3):
+            assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
+        service.cycle()
+        blocked = client.get(GMAIL).json()
+        assert blocked["coverage_gap"] and blocked["recovery_required"]
+        assert blocked["jobs"] == {"assessed": 1}
+        recovery = {"ticket": blocked["recovery_ticket"]}
+        assert client.post(GMAIL + "/recover", json=recovery, headers=other).status_code == 409
+        assert client.post(GMAIL + "/recover", json={"ticket": "0" * 64}).status_code == 409
+        assert client.post(GMAIL + "/recover", json=recovery).status_code == 200
+        resumed = client.get(GMAIL).json()
+        assert resumed["coverage_gap"] and not resumed["recovery_required"] and not resumed["sync_pending"]
+        assert resumed["recovery_ticket"] is None
+        assert resumed["assessments"] == blocked["assessments"]
+        assert client.get(GMAIL + "/warnings").json() == original_warnings
+
+        assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
+        assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
+        with app.state.store.transaction() as db:
+            db.execute("UPDATE gmail_fixtures SET received_at = (SELECT activated_at FROM gmail_history_connections) WHERE seq = 6")
+        assert client.post(GMAIL + "/recover", json=recovery).status_code == 200
+        service.cycle()
+        assert client.post(GMAIL + "/recover", json=recovery).status_code == 200
+        service.cycle()
+        completed = client.get(GMAIL).json()
+        assert completed["coverage_gap"] and not completed["sync_pending"]
+        assert completed["jobs"] == {"assessed": 2, "skipped": 1}
+        assert {item["message_id"] for item in completed["assessments"]} == {"fixture-1", "fixture-5"}
+        assert len(client.get(GMAIL + "/warnings").json()) == 2
+
+
+def test_recovery_waiting_on_consent_withdrawal_cannot_resume_a_replacement_connection(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.ingestion.gmail_fixture.HISTORY_WINDOW", 1)
+    app = create_app(tmp_path / "scamsentry.sqlite3")
+    service = app.state.gmail_fixtures
+    entered, released = Event(), Event()
+    recover = service.recover
+
+    def delayed_recovery(account, ticket):
+        entered.set()
+        assert released.wait(5)
+        return recover(account, ticket)
+
+    monkeypatch.setattr(service, "recover", delayed_recovery)
+    with TestClient(app, headers={"Authorization": "Bearer " + app.state.store.provision()}) as client:
+        def expire_connection():
+            authorize(client)
+            for _ in range(2):
+                assert client.post(GMAIL + "/inject", json={"fixture": 0}).status_code == 200
+            service.cycle()
+            return client.get(GMAIL).json()["recovery_ticket"]
+
+        original = expire_connection()
+        assert original
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            attempt = pool.submit(client.post, GMAIL + "/recover", json={"ticket": original})
+            try:
+                assert entered.wait(5)
+                assert client.put("/consent", json={"granted": False}).status_code == 200
+                assert client.get(GMAIL).json()["connected"] is False
+                replacement = expire_connection()
+                assert replacement and replacement != original
+            finally:
+                released.set()
+            assert attempt.result(timeout=5).status_code == 409
+
+        still_blocked = client.get(GMAIL).json()
+        assert still_blocked["recovery_ticket"] == replacement
+        assert still_blocked["jobs"] == {} and still_blocked["assessments"] == []
+        assert client.post(GMAIL + "/recover", json={"ticket": replacement}).status_code == 200
 
 
 def test_gmail_cycle_processes_other_accounts_during_a_fixture_failure(tmp_path, monkeypatch):

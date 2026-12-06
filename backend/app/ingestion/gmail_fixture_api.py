@@ -25,6 +25,11 @@ class _Fixture(BaseModel):
     inbox: bool = True
 
 
+class _Recovery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ticket: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 def router(ingestion, credentials, scheduler):
     api = APIRouter(prefix="/simulation/gmail")
     store = ingestion.history.store
@@ -61,6 +66,12 @@ def router(ingestion, credentials, scheduler):
     @api.get("/warnings")
     def warnings(user=Depends(current_user)):
         return ingestion.worker.warnings.recent(user["id"])
+
+    @api.post("/recover")
+    def recover(body: _Recovery, user=Depends(current_user)):
+        if not ingestion.recover(user["id"], body.ticket):
+            raise HTTPException(409, "Gmail fixture recovery is no longer current")
+        return {"recovered": True}
 
     @api.post("/inject")
     def inject(body: _Fixture, user=Depends(current_user)):

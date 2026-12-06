@@ -10,6 +10,7 @@ from .gmail_assessment import AssessmentStatus, FixtureMessage, FixtureMetadata,
 from .gmail_sync import GmailHistorySync
 
 FIXTURE_CAP = 1000
+HISTORY_WINDOW = 200
 PAGE_OF_ACCOUNTS = 20
 JOBS_PER_ACCOUNT = 20
 
@@ -57,7 +58,7 @@ class GmailFixtureMailbox:
         with self.history.store.transaction(read_only=True) as db:
             newest = self.checkpoint(db, connection_id)
             after, through = continuation if continuation is not None else (start, newest)
-            if not 0 <= start <= after <= through <= newest:
+            if not max(0, newest - HISTORY_WINDOW) <= start <= after <= through <= newest:
                 return 404, {}
             rows = db.execute("""SELECT seq FROM gmail_fixtures WHERE connection_id = ? AND inbox = 1
                                AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?""",
@@ -126,14 +127,21 @@ class GmailFixtureIngestion:
         connection = self.history.active_connection(db, account)
         if connection is None:
             return {"connected": False, "retention": False, "warning_consent": False, "warning_count": 0, "recovery_required": False,
+                    "recovery_ticket": None, "coverage_gap": False,
                     "sync_pending": False, "jobs": {}, "assessments": []}
         connection_id = connection["connection_id"]
         grant = self.worker.retention.active_grant(db, connection_id)
         warning_consent, warning_count, _ = self.worker.warnings.counts(db, account)
+        needs_recovery = bool(connection["recovery_required"])
         jobs = dict(db.execute("""SELECT CASE WHEN ready = 0 THEN 'staged' ELSE state END, count(*)
                                FROM gmail_history_candidates WHERE connection_id = ? GROUP BY 1""", (connection_id,)))
         return {"connected": True, "retention": grant is not None,
                 "warning_consent": warning_consent, "warning_count": warning_count,
-                "recovery_required": bool(connection["recovery_required"]),
+                "recovery_required": needs_recovery,
+                "recovery_ticket": self.history.recovery_ticket(connection_id, connection["revision"]) if needs_recovery else None,
+                "coverage_gap": needs_recovery or connection["recovered_revision"] is not None,
                 "sync_pending": self.mailbox.checkpoint(db, connection_id) > int(connection["cursor"]), "jobs": jobs,
                 "assessments": self.worker.retention.summaries(db, connection_id)}
+
+    def recover(self, account: str, ticket: str) -> bool:
+        return self.history.recover(account, ticket, self.mailbox.checkpoint)
