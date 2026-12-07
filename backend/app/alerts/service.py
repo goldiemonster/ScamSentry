@@ -51,6 +51,8 @@ SCHEMA=(
 
 
 class Alerts:
+    contacts = None
+
     def __init__(self,store,clock=time.time):
         self.store,self.clock=store,clock
         # One additive migration; no old alert content exists.
@@ -97,6 +99,8 @@ class Alerts:
             db.execute("INSERT INTO alert_permission_events(account,granted,generation,policy,recorded,reason) VALUES(?,?,?,?,?,?)",
                        (account,int(granted),generation,VERSION,now,reason))
         if not granted:
+            if self.contacts and self.contacts.sharing(db, account):
+                self.contacts.set_sharing(db, account, "suspend")
             db.execute("DELETE FROM alert_events WHERE account=?",(account,))
             db.execute("DELETE FROM alert_health WHERE account=?",(account,))
         return self.permission(db,account)
@@ -106,6 +110,8 @@ class Alerts:
             self.set_permission(db,account,False,reason)
 
     def pause(self,db,account):
+        if self.contacts and self.contacts.sharing(db, account):
+            self.contacts.set_sharing(db, account, "suspend")
         # Already visible high-risk warnings remain; undelivered medium content is removed.
         db.execute("DELETE FROM alert_events WHERE account=? AND visible IS NULL",(account,))
         db.execute("""UPDATE alert_outbox SET status='cancelled',lease=NULL,lease_until=NULL,finished=?
@@ -165,6 +171,8 @@ class Alerts:
                     result["engine_version"],VERSION,now,now))
         db.execute("INSERT INTO alert_outbox(alert_id,status,due,expires,batch_slot) VALUES(?,?,?,?,?)",
                    (identifier,"manual" if target is None else "pending",target,now+DAY,target))
+        if self.contacts and priority == "P0":
+            self.contacts.automatic(db, account, identifier, received)
 
     def claim(self,account):
         with self.store.transaction() as db:
@@ -261,11 +269,14 @@ class Alerts:
                     engine_version=r["engine_version"],policy_version=r["policy_version"],
                     batch=r["batch"],scheduled=r["batch_slot"])
 
-    def inbox(self,db,account,limit=50,offset=0):
+    def inbox_index(self,db,account,limit,offset=0):
         if not self.allowed(db,account,active=False):
             return []
-        ids=db.execute("""SELECT id FROM alert_events WHERE account=? AND visible IS NOT NULL AND created>?
+        return db.execute("""SELECT id,priority,created FROM alert_events WHERE account=? AND visible IS NOT NULL AND created>?
             ORDER BY priority,created DESC,id LIMIT ? OFFSET ?""",(account,self.clock()-30*DAY,limit,offset)).fetchall()
+
+    def inbox(self,db,account,limit=50,offset=0):
+        ids=self.inbox_index(db,account,limit,offset)
         return [self.details(db,account,r[0]) for r in ids]
 
     def summary(self,db,account):

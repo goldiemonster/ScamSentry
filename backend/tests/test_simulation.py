@@ -76,6 +76,110 @@ def test_authorization_state_scope_denial_and_replay(sim):
     assert c.get("/simulation").json()["status"]=="active"
 
 
+def test_pending_activation_yields_to_withdrawal_and_new_authorization(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    state = begin(client)
+    entered, release = threading.Event(), threading.Event()
+    checkpoint = ingestion.provider.checkpoint
+
+    def delay_first_checkpoint(*args):
+        floor = checkpoint(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", delay_first_checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(callback, client, state)
+        try:
+            assert entered.wait(3)
+            assert pool.submit(callback, client, state).result(timeout=3).status_code == 400
+            withdrawal = pool.submit(client.post, "/simulation/permissions/withdraw", json={"permission": "retain"})
+            assert not withdrawal.result(timeout=3).json()["permissions"]["retain"]
+            new_state = begin(client, retain=False)
+        finally:
+            release.set()
+        assert older.result(timeout=5).status_code == 400
+    assert callback(client, new_state).status_code == 200
+    assert not client.get("/simulation").json()["permissions"]["retain"]
+
+
+def test_disconnect_rejects_a_resume_with_a_pending_checkpoint(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    connect(client)
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    entered, release = threading.Event(), threading.Event()
+    checkpoint = ingestion.provider.checkpoint
+
+    def delayed_checkpoint(*args):
+        floor = checkpoint(*args)
+        entered.set()
+        assert release.wait(5)
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", delayed_checkpoint)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resume = pool.submit(client.post, "/simulation/control", json={"action": "resume"})
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+        finally:
+            release.set()
+        assert resume.result(timeout=5).status_code == 409
+    assert client.get("/simulation").json()["status"] == "disconnected"
+
+
+def test_resume_skips_a_message_arriving_before_activation_at_the_same_time(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    instant = clock()
+    monkeypatch.setattr(ingestion, "clock", lambda: instant)
+    monkeypatch.setattr(ingestion.provider, "clock", lambda: instant)
+    checkpoint = ingestion.provider.checkpoint
+    arrivals = []
+
+    def arrive_after_checkpoint(mailbox, db=None):
+        floor = checkpoint(mailbox, db)
+        if db is None and not arrivals:
+            arrivals.append(ingestion.provider.inject(mailbox))
+        return floor
+
+    monkeypatch.setattr(ingestion.provider, "checkpoint", arrive_after_checkpoint)
+    assert client.post("/simulation/control", json={"action": "resume"}).status_code == 200
+    assert arrivals == [1]
+    instant += 1
+    assert ingestion.provider.inject(account, fixture=1) == 2
+    dashboard = client.post("/simulation/tick").json()
+    assert dashboard["jobs"] == {"done": 1} and dashboard["coverage"] == "gap"
+    with ingestion.store.transaction(read_only=True) as db:
+        assert [row["seq"] for row in db.execute("SELECT seq FROM sim_results")] == [2]
+
+
+def test_checkpoint_failure_consumes_activation_and_leaves_resume_retryable(sim, monkeypatch):
+    client, ingestion, _, _ = sim
+    checkpoint = ingestion.provider.checkpoint
+
+    def unavailable(*_args):
+        raise TemporaryFailure()
+
+    state = begin(client)
+    with monkeypatch.context() as patch:
+        patch.setattr(ingestion.provider, "checkpoint", unavailable)
+        assert callback(client, state).status_code == 503
+    assert callback(client, state).status_code == 400
+    connect(client)
+
+    assert client.post("/simulation/control", json={"action": "pause"}).status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(ingestion.provider, "checkpoint", unavailable)
+        assert client.post("/simulation/control", json={"action": "resume"}).status_code == 503
+    assert client.get("/simulation").json()["status"] == "paused"
+    assert client.post("/simulation/control", json={"action": "resume"}).status_code == 200
+
+
 def test_inbox_activation_dedup_and_privacy(sim):
     c,s,a,clock=sim
     s.provider.inject(a)
@@ -91,6 +195,114 @@ def test_inbox_activation_dedup_and_privacy(sim):
     assert s.provider.fetch_count==1
     assert b"Send me money today" not in s.store.path.read_bytes()
     assert c.post("/simulation/inject",json={"fixture":0,"text":"private"}).status_code==422
+
+
+def test_disconnect_finishes_while_mailbox_history_is_pending(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def delayed_history(*args):
+        references = history(*args)
+        entered.set()
+        assert release.wait(5)
+        return references
+
+    monkeypatch.setattr(ingestion.provider, "history", delayed_history)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(client.post, "/simulation/tick")
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+            connect(client)
+        finally:
+            release.set()
+        status = tick.result(timeout=5).json()
+    assert status["status"] == "active"
+    assert status["jobs"] == {}
+    assert status["processed"] == 0
+
+
+def test_overlapping_mailbox_reads_preserve_newer_progress(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def first_page_waits(*args):
+        references = history(*args)
+        if len(references) == 1:
+            entered.set()
+            assert release.wait(5)
+        return references
+
+    monkeypatch.setattr(ingestion.provider, "history", first_page_waits)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.synchronize, account)
+        try:
+            assert entered.wait(3)
+            newer = pool.submit(client.post, "/simulation/inject", json={"fixture": 1})
+            assert newer.result(timeout=3).status_code == 200
+            newer = pool.submit(client.post, "/simulation/tick")
+            assert newer.result(timeout=3).json()["processed"] == 2
+        finally:
+            release.set()
+        older.result(timeout=5)
+    status = client.get("/simulation").json()
+    assert status["jobs"] == {"done": 2}
+    assert status["coverage"] == "current"
+    assert ingestion.provider.fetch_count == 2
+
+
+def test_late_sync_failure_cannot_replace_a_successful_empty_sync(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    entered, release = threading.Event(), threading.Event()
+    history = ingestion.provider.history
+
+    def delayed_failure(*args):
+        if entered.is_set():
+            return history(*args)
+        entered.set()
+        assert release.wait(5)
+        raise TemporaryFailure()
+
+    monkeypatch.setattr(ingestion.provider, "history", delayed_failure)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.synchronize, account)
+        try:
+            assert entered.wait(3)
+            newer = pool.submit(ingestion.synchronize, account)
+            newer.result(timeout=3)
+        finally:
+            release.set()
+        older.result(timeout=5)
+    assert client.get("/simulation").json()["coverage"] == "current"
+
+
+def test_expired_reference_cannot_return_from_pending_history(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    history = ingestion.provider.history
+
+    def expire_after_read(*args):
+        references = history(*args)
+        clock.advance(service.DAY + 1)
+        ingestion.cleanup()
+        return references
+
+    with ingestion.store.transaction() as db:
+        db.execute("UPDATE accounts SET expires=? WHERE id=?", (clock() + 2 * service.DAY, account))
+    monkeypatch.setattr(ingestion.provider, "history", expire_after_read)
+    ingestion.synchronize(account)
+    status = client.get("/simulation").json()
+    assert status["jobs"] == {}
+    assert status["coverage"] == "gap"
 
 
 def test_account_isolation_and_state_binding(sim):
@@ -173,6 +385,80 @@ def test_worker_lease_recovery_and_unavailable(sim):
     s.provider.fault(a,"fetch",Unavailable)
     assert s.work(a)
     assert c.get("/simulation").json()["jobs"]=={"done":1,"unavailable":1}
+
+
+def test_disconnect_during_message_retrieval_discards_fixture(sim, monkeypatch):
+    client, ingestion, account, _ = sim
+    connect(client)
+    assert client.put("/alerts/consent", json={"granted": True}).status_code == 200
+    ingestion.provider.inject(account)
+    entered, release = threading.Event(), threading.Event()
+    fetch = ingestion.provider.fetch
+    assess = service.assess
+    assessments = []
+
+    def delayed_fetch(*args):
+        body = fetch(*args)
+        entered.set()
+        assert release.wait(5)
+        return body
+
+    def count_assessment(body):
+        assessments.append(1)
+        return assess(body)
+
+    monkeypatch.setattr(ingestion.provider, "fetch", delayed_fetch)
+    monkeypatch.setattr(service, "assess", count_assessment)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tick = pool.submit(client.post, "/simulation/tick")
+        try:
+            assert entered.wait(3)
+            disconnect = pool.submit(client.post, "/simulation/control", json={"action": "disconnect"})
+            assert disconnect.result(timeout=3).json()["status"] == "disconnected"
+        finally:
+            release.set()
+        status = tick.result(timeout=5).json()
+    assert status["processed"] == 0 and status["assessments"] == [] and status["jobs"] == {}
+    assert not assessments
+    assert client.get("/alerts").json() == []
+
+
+def test_reclaimed_lease_discards_late_fixture_before_analysis(sim, monkeypatch):
+    client, ingestion, account, clock = sim
+    connect(client)
+    ingestion.provider.inject(account)
+    ingestion.synchronize(account)
+    entered, release = threading.Event(), threading.Event()
+    fetch = ingestion.provider.fetch
+    assess = service.assess
+    assessments = []
+
+    def delay_first_fetch(*args):
+        body = fetch(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return body
+
+    def count_assessment(body):
+        assessments.append(1)
+        return assess(body)
+
+    monkeypatch.setattr(ingestion.provider, "fetch", delay_first_fetch)
+    monkeypatch.setattr(service, "assess", count_assessment)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(ingestion.work, account)
+        try:
+            assert entered.wait(3)
+            clock.advance(service.LEASE + 1)
+            replacement = pool.submit(ingestion.work, account)
+            assert replacement.result(timeout=3)
+        finally:
+            release.set()
+        assert not older.result(timeout=5)
+    status = client.get("/simulation").json()
+    assert status["processed"] == len(assessments) == 1
+    assert status["jobs"] == {"done": 1}
 
 
 def test_revocation_during_analysis_discards_result(sim,monkeypatch):
