@@ -86,7 +86,7 @@ function WarningSummary({warning}: {warning: Preview}) {
 }
 
 export function TrustedContacts({token, alerts, onRotate}: {
-  token: string; alerts: {id: string; priority: string; title: string}[]; onRotate: (bearer: string, secret: string) => void
+  token: string; alerts: {id: string; priority: string; title: string; source?: string}[]; onRotate: (bearer: string, secret: string) => void
 }) {
   const [overview, setOverview] = useState<Overview | null>(null)
   const [secret, setSecret] = useState('')
@@ -132,7 +132,9 @@ export function TrustedContacts({token, alerts, onRotate}: {
       await refresh()
     }, message)
   }
-  const shareable = alerts.filter(item => item.priority === 'P0')
+  const shareable = alerts.filter(item => item.priority === 'P0' && item.source === undefined)
+  const currentPreview = overview?.sharing === 'enabled' && shareable.some(item => item.id === preview?.alert)
+    ? preview : null
   return <section aria-labelledby="contact-heading">
     <h2 id="contact-heading">Trusted contacts</h2>
     <p>Share a brief synthetic warning with someone you choose. They can check in and mark it received. Your contacts have no access to your mailbox or account controls.</p>
@@ -192,7 +194,8 @@ export function TrustedContacts({token, alerts, onRotate}: {
       {overview.outgoing.length === 0 && <p>No outgoing trusted contacts.</p>}
       {overview.outgoing.some(link => link.state === 'active') && <>
         <label htmlFor="share-alert">High-risk warning to share</label>
-        <select id="share-alert" value={alert} onChange={event => {setAlert(event.target.value); setPreview(null)}}>
+        <p id="share-alert-source">Sharing is available for high-risk warnings from the original simulator.</p>
+        <select id="share-alert" aria-describedby="share-alert-source" value={alert} onChange={event => {setAlert(event.target.value); setPreview(null)}}>
           <option value="">Choose a warning from your personal alerts</option>
           {shareable.map(item => <option value={item.id} key={item.id}>{item.title}</option>)}
         </select>
@@ -208,18 +211,18 @@ export function TrustedContacts({token, alerts, onRotate}: {
               const warning = await contactRequest<Preview>(token, path + '/preview', 'POST', {alert})
               setPreview({link: link.id, alert, warning})
             }, 'Manual sharing preview ready.')}>Preview shared warning</button>
-            {preview?.link === link.id && <div>
-              <WarningSummary warning={preview.warning}/>
+            {currentPreview?.link === link.id && <div>
+              <WarningSummary warning={currentPreview.warning}/>
               <button disabled={busy} onClick={() => run(async () => {
                 const result = await contactRequest<{status: 'queued' | 'already_submitted'}>(token, path + '/share', 'POST', {
-                  alert: preview.alert, challenge: await challenge('share', link.id + ':' + preview.alert),
+                  alert: currentPreview.alert, challenge: await challenge('share', link.id + ':' + currentPreview.alert),
                 })
                 setPreview(null)
                 if (result.status === 'already_submitted') return 'This warning was already submitted to this contact.'
               }, 'Warning queued for the local contact inbox.')}>Confirm and share this warning</button>
               <button onClick={() => setPreview(null)}>Close sharing preview</button>
             </div>}
-            <p>Automatic sharing applies to new high-risk warnings after a 24-hour waiting period.</p>
+            <p>Automatic sharing applies to new high-risk warnings from the original simulator after a 24-hour waiting period.</p>
             {link.automatic_after ? <><p>Automatic sharing eligible from {new Date(link.automatic_after * 1000).toLocaleString()}.</p>
               <button disabled={busy} onClick={() => reduce(path + '/automatic', 'Automatic sharing turned off.', 'PUT', {enabled: false})}>Turn off automatic sharing</button>
             </> : <button disabled={busy || overview.sharing !== 'enabled'} onClick={() => change('automatic', path + '/automatic', link.id, 'Automatic sharing starts its 24-hour waiting period.', {enabled: true}, 'PUT')}>Approve automatic high-risk sharing</button>}

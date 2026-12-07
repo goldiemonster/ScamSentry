@@ -87,9 +87,28 @@ async function runContactFlow(browser, axe, provision) {
   await enroll(owner, ownerAccount, recipient, recipientAccount)
 
   await press(owner, 'Add synthetic fixture')
+  // Exercise the mix of sources supplied by the personal inbox.
+  const fixtureWarning = {
+    id: 'gmail-' + 'a'.repeat(32), source: 'gmail_fixture', priority: 'P0',
+    title: 'Fixture mailbox practice warning', guidance: 'Review this practice warning.',
+    acknowledged: null, feedback: null, delivery_status: 'manual', reminder_count: 0, batch: null,
+  }
+  const inboxPage = url => ['/api/alerts', '/api/alerts/page'].includes(url.pathname)
+  const addFixtureWarning = async route => {
+    const response = await route.fetch()
+    const data = await response.json()
+    const json = Array.isArray(data)
+      ? [...data, fixtureWarning]
+      : {...data, items: [...data.items, fixtureWarning]}
+    await route.fulfill({response, json})
+  }
+  await owner.route(inboxPage, addFixtureWarning)
   await press(owner, 'Process simulated Inbox')
+  await owner.getByRole('heading', {name: 'High risk: Fixture mailbox practice warning'}).waitFor()
   const select = owner.getByLabel('High-risk warning to share')
   await select.locator('option').nth(1).waitFor({state: 'attached'})
+  assert.equal(await select.locator('option', {hasText: fixtureWarning.title}).count(), 0)
+  await owner.unroute(inboxPage, addFixtureWarning)
   await tabTo(owner, select)
   await owner.keyboard.press('ArrowDown')
   await owner.keyboard.press('Enter')
