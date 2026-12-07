@@ -62,4 +62,4 @@ Participant acceptance remains unmeasured. Run moderated sessions with older adu
 | At least 95% | Identify the enrolled recipient, describe the limited information shared, stop sharing unaided, and explain the contact’s limited role. |
 | At least 90% | Distinguish a warning from confirmed fraud and explain that revocation cannot recall a warning already seen or copied. |
 
-Record unaided completion counts for each task and the percentage of participants who complete all tasks within each gate. Record accessibility barriers without retaining participant identifiers or session recordings in the repository. Keep the pull request in draft pending participant validation.
+Record unaided completion counts for each task and the percentage of participants who complete all tasks within each gate. Record accessibility barriers without retaining participant identifiers or session recordings in the repository. Participant acceptance remains open until moderated sessions are measured.

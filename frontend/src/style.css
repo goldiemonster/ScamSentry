@@ -17,3 +17,6 @@ section[aria-labelledby=contact-heading] select:focus-visible {
   outline: 3px solid #162338;
   outline-offset: 3px;
 }
+
+#gmail-fixture-choice{max-width:100%;min-height:44px;box-sizing:border-box;padding:8px;font:inherit;color:inherit;background:#fff;border:2px solid #8293a9;border-radius:8px}
+#gmail-fixture-choice:focus-visible{outline:3px solid #162338;outline-offset:3px}

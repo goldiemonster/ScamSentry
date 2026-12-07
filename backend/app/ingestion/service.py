@@ -75,7 +75,8 @@ class Ingestion:
                 policy TEXT NOT NULL, recorded REAL NOT NULL, reason TEXT NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS sim_permission_events_account ON sim_permission_events(account,id)")
             for table, fields in (
-                ("sim_connections", {"last_sync":"REAL", "last_processed":"REAL", "failure_count":"INTEGER NOT NULL DEFAULT 0"}),
+                ("sim_connections", {"last_sync":"REAL", "last_processed":"REAL", "failure_count":"INTEGER NOT NULL DEFAULT 0",
+                                     "sync_revision":"INTEGER NOT NULL DEFAULT 0"}),
                 ("sim_results", {"engine_version":"TEXT", "policy_version":"TEXT", "assessment_status":"TEXT",
                                  "uncertainty_reason":"TEXT", "potential_harm":"TEXT"})):
                 present={r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -93,6 +94,8 @@ class Ingestion:
             fields={r["name"] for r in db.execute("PRAGMA table_info(sim_pending)")}
             if "policy" not in fields:
                 db.execute("ALTER TABLE sim_pending ADD COLUMN policy TEXT")
+            if "claimed" not in fields:
+                db.execute("ALTER TABLE sim_pending ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
             db.execute("DELETE FROM sim_pending WHERE policy IS NULL OR policy<>?",(POLICY,))
 
     def permissions(self, db, account):
@@ -143,31 +146,57 @@ class Ingestion:
         return {"state":state, "scope":SCOPE, "simulation":True}
 
     def callback(self, account, state, approved, scope):
-        # Consume a matched state even on denial; commit before returning any error.
+        state_hash = digest(state)
         with self.store.transaction() as db:
             pending = db.execute("SELECT * FROM sim_pending WHERE account=?", (account,)).fetchone()
-            if not pending or not secrets.compare_digest(pending["state_hash"], digest(state)):
+            if not pending or pending["claimed"] or not secrets.compare_digest(pending["state_hash"], state_hash):
+                return False
+            if not approved or scope != SCOPE or not self._can_activate(db, account, pending):
+                db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
+                return False
+            # Claim the state before starting the lookup. Consent changes can still remove it.
+            db.execute("UPDATE sim_pending SET claimed=1 WHERE account=?", (account,))
+
+        floor = self._checkpoint(account)
+        with self.store.transaction() as db:
+            pending = db.execute("SELECT * FROM sim_pending WHERE account=? AND state_hash=? AND claimed=1",
+                                 (account, state_hash)).fetchone()
+            if not pending:
                 return False
             db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
-            user = db.execute("SELECT * FROM accounts WHERE id=? AND expires>?", (account,self.clock())).fetchone()
-            if not user or not has_consent(user) or pending["expires"]<=self.clock() or pending["policy"]!=POLICY or not approved or scope!=SCOPE:
+            if not self._can_activate(db, account, pending):
                 return False
-            floor = self.provider.checkpoint(account, db)
             previous = db.execute("SELECT generation FROM sim_connections WHERE account=?", (account,)).fetchone()
             generation = previous[0]+1 if previous else 1
+            activated = self.clock()
             db.execute("DELETE FROM sim_connections WHERE account=?", (account,))
             db.execute("INSERT INTO sim_connections(account,generation,status,policy,retain,activated,floor,cursor,watch_until,coverage,epoch,processed) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
-                       (account,generation,"active",POLICY,pending["retain"],self.clock(),floor,floor,
-                        self.clock()+7*DAY,"catching_up",self.epoch))
+                       (account,generation,"active",POLICY,pending["retain"],activated,floor,floor,
+                        activated+7*DAY,"catching_up",self.epoch))
             self.record_permissions(db,account,True,True,bool(pending["retain"]),"authorize")
             return True
 
+    def _can_activate(self, db, account, pending):
+        now = self.clock()
+        user = db.execute("SELECT consent,consent_version FROM accounts WHERE id=? AND expires>?",
+                          (account, now)).fetchone()
+        return bool(user and has_consent(user) and pending["expires"] > now and pending["policy"] == POLICY)
+
+    def _checkpoint(self, account):
+        try:
+            return self.provider.checkpoint(account)
+        except TemporaryFailure as exc:
+            raise HTTPException(503, "Simulated mailbox checkpoint unavailable") from exc
+
     def active(self, db, account):
+        return self._authorized_connection(db, account, "active")
+
+    def _authorized_connection(self, db, account, status):
         return db.execute("""SELECT c.* FROM sim_connections c JOIN accounts a ON a.id=c.account JOIN sim_permissions p ON p.account=c.account
-          WHERE c.account=? AND c.status='active' AND c.epoch=? AND c.policy=?
+          WHERE c.account=? AND c.status=? AND c.epoch=? AND c.policy=?
           AND p.policy=c.policy AND p.scanning=1 AND p.processing=1
           AND a.consent=1 AND a.consent_version=? AND a.expires>?""",
-          (account,self.epoch,POLICY,CONSENT_VERSION,self.clock())).fetchone()
+          (account,status,self.epoch,POLICY,CONSENT_VERSION,self.clock())).fetchone()
 
     def stop(self, db, account, status):
         db.execute("DELETE FROM sim_pending WHERE account=?", (account,))
@@ -185,46 +214,81 @@ class Ingestion:
             db.execute("DELETE FROM sim_results WHERE account=?", (account,))
             self.provider.clear(account, db)
 
-    def control(self, db, user, action):
-        account=user["id"]
-        if action in ("pause","disconnect"):
-            self.stop(db,account,"paused" if action=="pause" else "disconnected")
-        elif action=="resume":
-            row=db.execute("SELECT * FROM sim_connections WHERE account=?", (account,)).fetchone()
-            if not row or row["status"]!="paused" or row["epoch"]!=self.epoch or not has_consent(user) or not all(self.permissions(db,account)[k] for k in ("scanning","processing")):
+    def resume(self, account):
+        with self.store.transaction(read_only=True) as db:
+            before = self._authorized_connection(db, account, "paused")
+            if not before:
                 raise conflict()
-            # A pause is a coverage gap; do not import messages received during it.
-            floor=self.provider.checkpoint(account, db)
-            db.execute("UPDATE sim_connections SET status='active', floor=?, cursor=?, activated=?, coverage='gap' WHERE account=?",
-                       (floor,floor,self.clock(),account))
+
+        floor = self._checkpoint(account)
+        with self.store.transaction() as db:
+            current = self._authorized_connection(db, account, "paused")
+            if not current or current["generation"] != before["generation"]:
+                raise conflict()
+            db.execute("""UPDATE sim_connections SET status='active', floor=?, cursor=?, activated=?, coverage='gap'
+                          WHERE account=?""", (floor, floor, self.clock(), account))
 
     def synchronize(self, account):
-        with self.store.transaction() as db:
-            c=self.active(db,account)
-            if not c:
+        with self.store.transaction(read_only=True) as db:
+            before = self.active(db, account)
+            if not before:
                 raise conflict()
+        # Provider reads and renewal can wait without blocking consent changes.
+        watch_until = before["watch_until"]
+        refs = None
+        history_expired = False
+        try:
+            if watch_until <= self.clock() + DAY:
+                self.provider.renew(account)
+                watch_until = self.clock() + 7 * DAY
             try:
-                if c["watch_until"]<=self.clock()+DAY:
-                    self.provider.renew(account)
-                    db.execute("UPDATE sim_connections SET watch_until=? WHERE account=?", (self.clock()+7*DAY,account))
-                gap=c["coverage"]=="gap"
-                try:
-                    refs=self.provider.history(account,c["cursor"],PAGE,db)
-                except HistoryExpired:
-                    refs=self.provider.recover(account,c["cursor"],PAGE,db)
-                    gap=True
-                cursor=c["cursor"]
+                refs = self.provider.history(account, before["cursor"], PAGE)
+            except HistoryExpired:
+                history_expired = True
+                refs = self.provider.recover(account, before["cursor"], PAGE)
+        except TemporaryFailure:
+            pass
+        except Revoked:
+            with self.store.transaction() as db:
+                current = self.active(db, account)
+                if current and current["generation"] == before["generation"]:
+                    self.stop(db, account, "revoked")
+            return
+
+        with self.store.transaction() as db:
+            current = self.active(db, account)
+            if (not current or current["generation"] != before["generation"]
+                    or current["sync_revision"] != before["sync_revision"]):
+                return
+
+            gap = current["coverage"] == "gap" or history_expired
+            cursor = current["cursor"]
+            last_sync = current["last_sync"]
+            coverage = "degraded"
+            if refs is not None:
+                last_sync = self.clock()
+                coverage = "catching_up" if len(refs) == PAGE else "current"
                 for ref in refs:
-                    cursor=max(cursor,ref.sequence)
-                    if ref.inbox and ref.sequence>c["floor"] and ref.received>=c["activated"]:
-                        db.execute("INSERT OR IGNORE INTO sim_jobs(account,generation,seq,received,status,due) VALUES(?,?,?,?,?,?)",
-                                   (account,c["generation"],ref.sequence,ref.received,"pending",self.clock()))
-                db.execute("UPDATE sim_connections SET cursor=?, coverage=?,last_sync=? WHERE account=?",
-                           (cursor,"gap" if gap else "catching_up" if len(refs)==PAGE else "current",self.clock(),account))
-            except TemporaryFailure:
-                db.execute("UPDATE sim_connections SET coverage=CASE WHEN coverage='gap' THEN 'gap' ELSE 'degraded' END WHERE account=?", (account,))
-            except Revoked:
-                self.stop(db,account,"revoked")
+                    cursor = max(cursor, ref.sequence)
+                    if not ref.inbox or ref.sequence <= current["floor"] or ref.received <= current["activated"]:
+                        continue
+                    if ref.received <= last_sync - DAY:
+                        gap = True
+                        continue
+                    db.execute("INSERT OR IGNORE INTO sim_jobs(account,generation,seq,received,status,due) VALUES(?,?,?,?,?,?)",
+                               (account, current["generation"], ref.sequence, ref.received, "pending", last_sync))
+            db.execute("""UPDATE sim_connections SET cursor=?, coverage=?, last_sync=?, watch_until=?,
+                       sync_revision=sync_revision+1 WHERE account=?""",
+                       (cursor, "gap" if gap else coverage, last_sync, watch_until, account))
+
+    def _active_lease(self, db, key, lease):
+        connection = self.active(db, key[0])
+        if not connection or connection["generation"] != key[1]:
+            return None
+        job = db.execute("""SELECT * FROM sim_jobs WHERE account=? AND generation=? AND seq=?
+                         AND lease=? AND status='leased' AND lease_until>?""",
+                         (*key, lease, self.clock())).fetchone()
+        return (connection, job) if job else None
 
     def work(self, account):
         with self.store.transaction() as db:
@@ -245,23 +309,21 @@ class Ingestion:
             key=(account,job["generation"],job["seq"])
             db.execute("UPDATE sim_jobs SET status='leased',lease=?,lease_until=?,attempts=attempts+1 WHERE account=? AND generation=? AND seq=?",
                        (lease,now+LEASE,*key))
-        # Admission and fetch serialized with revocation, then release DB during analysis.
+        # Authorize the lease before and after retrieval, then recheck at commit.
         result=None
         admitted=None
         outcome="done"
         try:
             with self.store.transaction(read_only=True) as db:
-                c=self.active(db,account)
-                if not c or c["generation"]!=key[1]:
-                    return False
-                owned=db.execute("SELECT 1 FROM sim_jobs WHERE account=? AND generation=? AND seq=? AND lease=? AND lease_until>?",
-                                 (*key,lease,self.clock())).fetchone()
-                if not owned:
+                if self._active_lease(db, key, lease) is None:
                     return False
                 if self.alerts:
                     alert_auth=self.alerts.allowed(db,account)
                     admitted=alert_auth["consent_generation"] if alert_auth else None
-                body=self.provider.fetch(account,key[2],db)
+            body = self.provider.fetch(account, key[2])
+            with self.store.transaction(read_only=True) as db:
+                if self._active_lease(db, key, lease) is None:
+                    return False
             if len(body)>10000:
                 outcome="unavailable"
             else:
@@ -284,13 +346,10 @@ class Ingestion:
                 raise
             outcome="retry"
         with self.store.transaction() as db:
-            c=self.active(db,account)
-            if not c or c["generation"]!=key[1]:
+            active_lease = self._active_lease(db, key, lease)
+            if active_lease is None:
                 return False
-            row=db.execute("SELECT * FROM sim_jobs WHERE account=? AND generation=? AND seq=? AND lease=? AND status='leased' AND lease_until>?",
-                           (*key,lease,self.clock())).fetchone()
-            if not row:
-                return False
+            c, row = active_lease
             now=self.clock()
             if outcome=="retry" and row["attempts"]<MAX_ATTEMPTS:
                 db.execute("UPDATE sim_jobs SET status='pending',due=?,lease=NULL,lease_until=NULL WHERE account=? AND generation=? AND seq=?",

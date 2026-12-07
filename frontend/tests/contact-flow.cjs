@@ -86,29 +86,26 @@ async function runContactFlow(browser, axe, provision) {
 
   await enroll(owner, ownerAccount, recipient, recipientAccount)
 
+  const gmail = owner.getByRole('region', {name: 'Gmail fixture mailbox'})
+  for (const label of ['Allow fixture Inbox scanning', 'Allow local fixture analysis']) {
+    await tabTo(owner, gmail.getByLabel(label, {exact: true}))
+    await owner.keyboard.press('Space')
+  }
+  await press(owner, 'Connect Gmail fixture mailbox')
+  await press(owner, 'Enable Gmail summary retention')
+  await gmail.getByText('Summary retention is on.', {exact: true}).waitFor()
+  await press(owner, 'Enable Gmail fixture warnings')
+  await gmail.getByText('Gmail fixture warnings are on.', {exact: true}).waitFor()
+  await press(owner, 'Add Gmail practice message')
+  const gmailWarning = owner.getByRole('article').filter({hasText: 'Gmail fixture · Inbox only.'})
+  await gmailWarning.waitFor()
+
   await press(owner, 'Add synthetic fixture')
-  // Exercise the mix of sources supplied by the personal inbox.
-  const fixtureWarning = {
-    id: 'gmail-' + 'a'.repeat(32), source: 'gmail_fixture', priority: 'P0',
-    title: 'Fixture mailbox practice warning', guidance: 'Review this practice warning.',
-    acknowledged: null, feedback: null, delivery_status: 'manual', reminder_count: 0, batch: null,
-  }
-  const inboxPage = url => ['/api/alerts', '/api/alerts/page'].includes(url.pathname)
-  const addFixtureWarning = async route => {
-    const response = await route.fetch()
-    const data = await response.json()
-    const json = Array.isArray(data)
-      ? [...data, fixtureWarning]
-      : {...data, items: [...data.items, fixtureWarning]}
-    await route.fulfill({response, json})
-  }
-  await owner.route(inboxPage, addFixtureWarning)
   await press(owner, 'Process simulated Inbox')
-  await owner.getByRole('heading', {name: 'High risk: Fixture mailbox practice warning'}).waitFor()
   const select = owner.getByLabel('High-risk warning to share')
   await select.locator('option').nth(1).waitFor({state: 'attached'})
-  assert.equal(await select.locator('option', {hasText: fixtureWarning.title}).count(), 0)
-  await owner.unroute(inboxPage, addFixtureWarning)
+  assert.equal(await select.locator('option[value^="gmail-"]').count(), 0)
+  assert.equal(await select.locator('option').count(), 2)
   await tabTo(owner, select)
   await owner.keyboard.press('ArrowDown')
   await owner.keyboard.press('Enter')
@@ -119,6 +116,9 @@ async function runContactFlow(browser, axe, provision) {
   await owner.getByText('Warning queued for the local contact inbox.', {exact: true}).waitFor()
   await recipient.getByText(/may need help/).waitFor({timeout: 8000})
   await press(recipient, /Mark warning from Contact .* received/)
+  await recipient.getByText(/Marked received/).waitFor()
+  await press(owner, 'Withdraw Gmail fixture warnings')
+  await gmailWarning.waitFor({state: 'detached'})
   await recipient.getByText(/Marked received/).waitFor()
 
   const reports = []

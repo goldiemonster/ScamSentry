@@ -12,12 +12,15 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.security import Store, authenticate, has_consent, record_consent, unauthorized
 from app.limits import RequestLimits
 from app.detection.engine import assess
+from app.ingestion.gmail_fixture import GmailFixtureIngestion
+from app.ingestion.gmail_fixture_api import router as gmail_fixture_router
 from app.ingestion.service import Ingestion
 from app.ingestion.scheduler import Scheduler
 from app.providers.simulated import SimulatedProvider
 from app.providers.base import TemporaryFailure
 from app.alerts.service import Alerts
 from app.alerts.api import router as alert_router
+from app.alerts.inbox import PersonalInbox
 from app.trusted_contacts.api import router as contact_router
 from app.trusted_contacts.service import TrustedContacts
 
@@ -102,7 +105,9 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
     app.state.alerts.contacts = app.state.contacts
     app.state.ingestion.contacts = app.state.contacts
     app.state.ingestion.alerts = app.state.alerts
-    app.state.scheduler = Scheduler(app.state.ingestion, scheduler_interval) if scheduler_interval is not None else None
+    app.state.gmail_fixtures = GmailFixtureIngestion(app.state.store, clock)
+    app.state.scheduler = (Scheduler(app.state.ingestion, scheduler_interval, gmail_fixtures=app.state.gmail_fixtures)
+                           if scheduler_interval is not None else None)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                        allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "Authorization"])
     app.add_middleware(RequestLimits, rate=rate)
@@ -122,7 +127,9 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
             raise unauthorized()
         return values[0]
 
-    app.include_router(alert_router(app.state.store,app.state.alerts,credentials))
+    personal_inbox = PersonalInbox(app.state.alerts, app.state.gmail_fixtures.worker.warnings)
+    app.include_router(alert_router(app.state.store,app.state.alerts,credentials,personal_inbox))
+    app.include_router(gmail_fixture_router(app.state.gmail_fixtures, credentials, app.state.scheduler))
     app.include_router(contact_router(app.state.store, app.state.contacts, credentials))
 
     @app.get("/health")
@@ -197,10 +204,18 @@ def create_app(path=None, rate=60, clock=time.time, scheduler_interval=None):
 
     @app.post("/simulation/control")
     def control(body: SimControl, authorization: str = Depends(credentials)):
+        ingestion = app.state.ingestion
+        if body.action == "resume":
+            with app.state.store.transaction(read_only=True) as db:
+                account = authenticate(db, authorization)["id"]
+            ingestion.resume(account)
+            with app.state.store.transaction(read_only=True) as db:
+                user = authenticate(db, authorization)
+                return ingestion.dashboard(db, user["id"])
         with app.state.store.transaction() as db:
             user = authenticate(db, authorization)
-            app.state.ingestion.control(db, user, body.action)
-            return app.state.ingestion.dashboard(db, user["id"])
+            ingestion.stop(db, user["id"], "paused" if body.action == "pause" else "disconnected")
+            return ingestion.dashboard(db, user["id"])
 
     @app.post("/simulation/inject")
     def inject(body: SimFixture, authorization: str = Depends(credentials)):

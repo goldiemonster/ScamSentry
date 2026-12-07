@@ -269,11 +269,14 @@ class Alerts:
                     engine_version=r["engine_version"],policy_version=r["policy_version"],
                     batch=r["batch"],scheduled=r["batch_slot"])
 
-    def inbox(self,db,account,limit=50,offset=0):
+    def inbox_index(self,db,account,limit,offset=0):
         if not self.allowed(db,account,active=False):
             return []
-        ids=db.execute("""SELECT id FROM alert_events WHERE account=? AND visible IS NOT NULL AND created>?
+        return db.execute("""SELECT id,priority,created FROM alert_events WHERE account=? AND visible IS NOT NULL AND created>?
             ORDER BY priority,created DESC,id LIMIT ? OFFSET ?""",(account,self.clock()-30*DAY,limit,offset)).fetchall()
+
+    def inbox(self,db,account,limit=50,offset=0):
+        ids=self.inbox_index(db,account,limit,offset)
         return [self.details(db,account,r[0]) for r in ids]
 
     def summary(self,db,account):
