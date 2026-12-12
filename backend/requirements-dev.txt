@@ -1,4 +1,4 @@
 -r requirements.txt
-pytest>=8,<10
+pytest>=9.2.0,<10
 pytest-cov>=7.1.0,<8
 httpx>=0.29.0,<1
